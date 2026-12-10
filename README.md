@@ -1,5 +1,7 @@
 # Causal Provenance Receipts (CPR)
 
+[![WhiteMagic Continuity Receipt Verify on x402-list](https://x402-list.com/badge/whitemagic-continuity-receipt-verify.svg)](https://x402-list.com/services/whitemagic-continuity-receipt-verify?utm_source=badge&utm_medium=referral&utm_campaign=embed)
+
 **An open specification, test vectors, and reference verifiers for signed agent-task records and offline integrity checks.**
 
 > **Project naming:** Formerly called *Continuity Receipts*, this project uses
