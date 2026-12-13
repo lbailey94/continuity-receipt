@@ -158,6 +158,14 @@
       "pacmi_score": "8/10",
       "note": "0.6 PACMI in-store baseline: no off-store anchor (T09/T10 vulnerable, 8/10)",
       "schema_valid": true
+    },
+    {
+      "file": "27_pacmi_whole_store_rollback.json",
+      "expected_verdict": "UNTRUSTED",
+      "expected_code": "head_mismatch",
+      "require_anchor": false,
+      "note": "0.6 PACMI T9: whole-store rollback leaves chain_head on an earlier receipt; freshness check refuses head_mismatch",
+      "schema_valid": true
     }
   ]
 }

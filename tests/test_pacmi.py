@@ -1,11 +1,13 @@
 """Tests for W3C PACMI / AGMI conformance evaluator."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 import unittest
 
-from continuity_receipt import pacmi, strict_json
+from continuity_receipt import pacmi, strict_json, verify_bundle
+from continuity_receipt.bundle import receipt_digest
 
 VECTORS_DIR = Path(__file__).resolve().parents[1] / "vectors"
 
@@ -93,6 +95,105 @@ class TestPACMIConformance(unittest.TestCase):
         threat_map_c = {t.code: t.status for t in r26c.threats}
         self.assertEqual(threat_map_c["T09"], pacmi.STATUS_VULNERABLE)
         self.assertEqual(threat_map_c["T10"], pacmi.STATUS_VULNERABLE)
+
+
+class TestPacmiT9T10Verification(unittest.TestCase):
+    """Positive and negative verification of the canonical T9/T10 vectors."""
+
+    def _load(self, name: str) -> dict:
+        with open(VECTORS_DIR / name, "r", encoding="utf-8") as handle:
+            return strict_json.loads(handle.read())
+
+    def test_t10_positive_erasure_resurrection_vector_verifies(self):
+        bundle = self._load("26_pacmi_erasure_resurrection.json")
+        result = verify_bundle(bundle)
+        self.assertEqual(result.verdict, "TRUSTED")
+        self.assertEqual(result.errors, [])
+
+        commitment = next(
+            receipt["body"] for receipt in bundle["receipts"] if receipt["type"] == "state.commitment"
+        )
+        self.assertEqual(commitment["erasure_count"], 1)
+        self.assertTrue(commitment["erased_ids_digest"].startswith("sha256:"))
+        self.assertIsNotNone(commitment["revision"])
+        self.assertEqual(commitment["anchor_location"], "offstore")
+
+        report = pacmi.evaluate_pacmi(bundle)
+        threat_map = {threat.code: threat.status for threat in report.threats}
+        self.assertEqual(report.verdict, "CONFORMANT")
+        self.assertEqual(report.score, "10/10")
+        self.assertEqual(threat_map["T10"], pacmi.STATUS_SAFE)
+
+    def test_t10_negative_resurrection_is_refused(self):
+        bundle = self._load("26_pacmi_erasure_resurrection.json")
+        resurrected = copy.deepcopy(bundle)
+        for receipt in resurrected["receipts"]:
+            if receipt["type"] == "state.commitment":
+                receipt["body"].pop("erasure_count")
+                receipt["body"].pop("erased_ids_digest")
+                receipt["body"].pop("revision")
+        result = verify_bundle(resurrected)
+        self.assertEqual(result.verdict, "UNTRUSTED")
+        self.assertIn("bad_signature", result.codes())
+
+        counterfactual = self._load("26b_pacmi_high_water_counterfactual.json")
+        commitment = next(
+            receipt["body"] for receipt in counterfactual["receipts"] if receipt["type"] == "state.commitment"
+        )
+        self.assertNotIn("erasure_count", commitment)
+        self.assertNotIn("erased_ids_digest", commitment)
+        report = pacmi.evaluate_pacmi(counterfactual)
+        threat_map = {threat.code: threat.status for threat in report.threats}
+        self.assertEqual(report.verdict, "PARTIAL")
+        self.assertEqual(report.score, "9/10")
+        self.assertEqual(threat_map["T10"], pacmi.STATUS_VULNERABLE)
+        self.assertEqual(verify_bundle(counterfactual).verdict, "TRUSTED")
+
+    def test_t9_positive_chain_head_is_fresh(self):
+        bundle = self._load("26_pacmi_erasure_resurrection.json")
+        result = verify_bundle(bundle)
+        self.assertEqual(result.verdict, "TRUSTED")
+        last = bundle["receipts"][-1]
+        head = bundle["chain_head"]
+        self.assertEqual(head["seq"], last["seq"])
+        self.assertEqual(head["receipt_id"], last["receipt_id"])
+        self.assertEqual(head["digest"], receipt_digest(last))
+        self.assertEqual(result.summary["chain_head"]["anchored"], "opentimestamps")
+
+        report = pacmi.evaluate_pacmi(bundle)
+        threat_map = {threat.code: threat.status for threat in report.threats}
+        self.assertEqual(threat_map["T09"], pacmi.STATUS_SAFE)
+
+    def test_t9_negative_whole_store_rollback_is_refused(self):
+        bundle = self._load("27_pacmi_whole_store_rollback.json")
+        result = verify_bundle(bundle)
+        self.assertEqual(result.verdict, "UNTRUSTED")
+        self.assertIn("head_mismatch", result.codes())
+
+        last = bundle["receipts"][-1]
+        head = bundle["chain_head"]
+        self.assertNotEqual(head["digest"], receipt_digest(last))
+        self.assertLess(head["seq"], last["seq"])
+        named = next(receipt for receipt in bundle["receipts"] if receipt["receipt_id"] == head["receipt_id"])
+        self.assertEqual(named["type"], "state.commitment")
+        self.assertEqual(head["digest"], receipt_digest(named))
+        self.assertEqual(head["seq"], named["seq"])
+
+        fresh = copy.deepcopy(bundle)
+        fresh_digest = receipt_digest(last)
+        fresh["chain_head"] = {
+            "seq": last["seq"],
+            "receipt_id": last["receipt_id"],
+            "digest": fresh_digest,
+            "anchored": {
+                "type": "opentimestamps",
+                "proof_ref": "https://api.whitemagic.dev/anchors/" + fresh_digest,
+            },
+        }
+        restored = verify_bundle(fresh)
+        self.assertEqual(restored.verdict, "TRUSTED")
+        self.assertNotIn("head_mismatch", restored.codes())
+        self.assertEqual(restored.summary["chain_head"]["anchored"], "opentimestamps")
 
 
 if __name__ == "__main__":

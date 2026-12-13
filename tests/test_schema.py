@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from continuity_receipt import verify_bundle  # noqa: E402
+
 try:
     import jsonschema
 except ImportError:  # pragma: no cover - CI installs jsonschema
@@ -71,6 +73,36 @@ class TestSchema(unittest.TestCase):
                 receipt["body"].pop("runner_profile", None)
         validator = validator_for(bundle)
         self.assertEqual(list(validator.iter_errors(bundle)), [])
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed")
+    def test_authority_grant_schema_documents_vector_24(self):
+        schema = json.loads((SCHEMA_DIR / "continuity-receipt-0.6.schema.json").read_text(encoding="utf-8"))
+        body = schema["$defs"]["body_authority_grant"]
+        self.assertIn("authority.grant", body["description"])
+        self.assertIn("24_authority_grant.json", body["description"])
+        self.assertIs(body["additionalProperties"], False)
+        self.assertEqual(
+            body["required"],
+            ["grant_id", "principal", "agent", "scope", "granted_at"],
+        )
+        self.assertEqual(
+            body["properties"]["principal"]["properties"]["assurance"]["enum"],
+            ["self_asserted", "issuer_verified"],
+        )
+        self.assertEqual(body["properties"]["review_policy"]["enum"], ["none", "flagged", "full"])
+        self.assertEqual(body["properties"]["scope"]["minItems"], 1)
+
+        bundle = json.loads((VECTORS / "24_authority_grant.json").read_text(encoding="utf-8"))
+        grant = next(receipt for receipt in bundle["receipts"] if receipt["type"] == "authority.grant")
+        self.assertEqual(grant["spec"], "continuity-receipt/0.6")
+        self.assertTrue(set(body["required"]).issubset(grant["body"]))
+        self.assertEqual(grant["body"]["principal"]["assurance"], "self_asserted")
+        self.assertEqual(grant["body"]["review_policy"], "none")
+        errors = list(validator_for(bundle).iter_errors(bundle))
+        self.assertEqual(errors, [])
+        result = verify_bundle(bundle)
+        self.assertEqual(result.verdict, "TRUSTED")
+        self.assertEqual(result.errors, [])
 
 
 if __name__ == "__main__":

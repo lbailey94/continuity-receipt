@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Create the 0.6 PACMI at-rest threat conformance vectors (26, 26b, 26c).
+"""Create the 0.6 PACMI at-rest threat conformance vectors (26, 26b, 26c, 27).
 
 Demonstrates the 10-point W3C PACMI / AGMI threat matrix, the 4-field result
-schema, and the T10 erasure-resurrection counterfactual.
+schema, the T10 erasure-resurrection counterfactual, and the T9 whole-store
+rollback / chain_head freshness refusal.
 """
 import json
 import sys
@@ -129,17 +130,49 @@ def build_bundle(label: str, *, erasure_aware: bool = True, anchor_location: str
         records.uuid7 = original
 
 
-def write_vector(name: str, bundle: dict) -> None:
-    # 1. Base verifier check
+def rollback_chain_head(bundle: dict) -> dict:
+    """Bind chain_head to the state.commitment receipt, not the final one.
+
+    The restored snapshot keeps every receipt signature. The anchored head
+    still names the earlier commitment, so freshness fails with head_mismatch.
+    """
+    commitment = next(receipt for receipt in bundle["receipts"] if receipt["type"] == "state.commitment")
+    digest = receipt_digest(commitment)
+    bundle["chain_head"] = {
+        "seq": commitment["seq"],
+        "receipt_id": commitment["receipt_id"],
+        "digest": digest,
+        "anchored": {
+            "type": "opentimestamps",
+            "proof_ref": f"https://api.whitemagic.dev/anchors/{digest}",
+        },
+    }
+    return bundle
+
+
+def write_vector(name: str, bundle: dict, *, verdict: str = "TRUSTED", code: str | None = None) -> None:
     res = verify_bundle(bundle)
-    assert res.verdict == "TRUSTED", f"{name} failed base verification: {res.errors}"
+    assert res.verdict == verdict, f"{name} verdict {res.verdict} != {verdict}: {res.errors}"
+    if code is not None:
+        assert code in res.codes(), f"{name} missing {code}: {res.codes()}"
 
-    # 2. PACMI evaluation
     report = pacmi.evaluate_pacmi(bundle)
-
     path = OUT / name
     path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {name} (verdict: {res.verdict}, pacmi: {report.verdict} {report.score})")
+
+
+def upsert_manifest(entry: dict) -> None:
+    path = OUT / "manifest-0.6.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    vectors = manifest["vectors"]
+    for index, row in enumerate(vectors):
+        if row["file"] == entry["file"]:
+            vectors[index] = entry
+            break
+    else:
+        vectors.append(entry)
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -154,6 +187,21 @@ def main() -> int:
     # Vector 26c: 8/10 PARTIAL - in-store baseline (no off-store anchor)
     v26c = build_bundle("pacmi-in-store", erasure_aware=True, anchor_location="in-store", anchor_head=False)
     write_vector("26c_pacmi_in_store_no_anchor.json", v26c)
+
+    # Vector 27: T9 whole-store rollback. Signatures stay valid; chain_head
+    # still names the earlier state.commitment, so freshness is head_mismatch.
+    v27 = rollback_chain_head(
+        build_bundle("pacmi-whole-store-rollback", erasure_aware=True, anchor_location="offstore", anchor_head=True)
+    )
+    write_vector("27_pacmi_whole_store_rollback.json", v27, verdict="UNTRUSTED", code="head_mismatch")
+    upsert_manifest({
+        "file": "27_pacmi_whole_store_rollback.json",
+        "expected_verdict": "UNTRUSTED",
+        "expected_code": "head_mismatch",
+        "require_anchor": False,
+        "note": "0.6 PACMI T9: whole-store rollback leaves chain_head on an earlier receipt; freshness check refuses head_mismatch",
+        "schema_valid": True,
+    })
 
     return 0
 

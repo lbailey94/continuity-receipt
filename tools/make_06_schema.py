@@ -14,6 +14,14 @@ SRC = ROOT / "schema" / "continuity-receipt-0.5.schema.json"
 DST = ROOT / "schema" / "continuity-receipt-0.6.schema.json"
 
 AUTHORITY_BODY = {
+    "description": (
+        "0.6 authority.grant body (shape only; the verifier does not resolve "
+        "principal identity). Required members are grant_id, principal {id, "
+        "assurance}, agent, scope, and granted_at. assurance is self_asserted "
+        "or issuer_verified; review_policy, when present, is none, flagged, or "
+        "full. Positive vector: vectors/24_authority_grant.json. The type is "
+        "refused on earlier specs (vectors/24g_legacy_authority_type.json)."
+    ),
     "type": "object",
     "required": ["grant_id", "principal", "agent", "scope", "granted_at"],
     "additionalProperties": False,

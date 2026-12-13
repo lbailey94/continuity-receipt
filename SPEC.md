@@ -248,6 +248,45 @@ it does not recompute the referenced store state, count, `head_digest`, or
 `merkle_root`, and treats `state_kind` and `scope` as opaque labels
 (`CONFORMANCE_TABLE.md` §F).
 
+0.6 PACMI vectors may also carry issuer claims `erasure_count` (integer),
+`erased_ids_digest` (`sha256:` of the erased-id set), `revision`,
+`anchor_location` (`offstore` when the commitment is registered outside the
+store), and `anchor_ref`. The core verifier does not recompute those claims.
+PACMI T10 treats an erasure-aware commitment together with an off-store
+anchor as the resurrection check
+(`vectors/26_pacmi_erasure_resurrection.json`; the high-water-only
+counterfactual is `vectors/26b_pacmi_high_water_counterfactual.json`). A
+whole-store rollback that leaves bundle-level `chain_head` naming an earlier
+receipt is `head_mismatch`
+(`vectors/27_pacmi_whole_store_rollback.json`).
+
+### 4.11 `authority.grant` (0.6 candidate)
+
+Shape-only authority record, valid only on `continuity-receipt/0.6`
+(`unknown_type` on earlier specs; vector `24g`). Required body members:
+
+| Member | Shape |
+|---|---|
+| `grant_id` | nonempty string |
+| `principal` | `{id, assurance}` with `assurance` of `self_asserted` or `issuer_verified` |
+| `agent` | nonempty identifier of the key that must sign bound receipts |
+| `scope` | nonempty list of nonempty strings |
+| `granted_at` | RFC 3339 UTC timestamp |
+
+Optional: `expires_at` (RFC 3339 UTC, and it must follow `granted_at`),
+`review_policy` (`none`, `flagged`, or `full`), `constraints` (object),
+`policy_ref` (`sha256:` digest), `gate_ref` (nonempty string). Unknown
+`review_policy` or `assurance` values and an empty `scope` are `malformed`
+(vectors `24h`, `24i`, `24j`).
+
+A 0.6 bound record (`task.decision`, `task.execution`, and the other bound
+stages) may carry `authority_ref`, the canonical digest of the grant.
+Resolution, chronology, agent match, and the grant window are checked in §7.
+The verifier does not resolve the principal and does not treat `assurance`
+as proof of identity. Schema:
+`schema/continuity-receipt-0.6.schema.json` `#/$defs/body_authority_grant`.
+Positive vector: `vectors/24_authority_grant.json`.
+
 ## 5. Canonicalization and signing
 
 - JSON canonicalization: **RFC 8785 (JCS)**. `continuity-receipt/0.1` is

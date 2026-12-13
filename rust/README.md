@@ -116,7 +116,7 @@ cargo test
 
 The vector runner reads `../vectors/manifest.json` (40 vectors),
 `../vectors/manifest-0.5.json` (21 vectors), and `../vectors/manifest-0.6.json`
-(19 vectors) and checks all 80 bundle
+(20 vectors) and checks all 81 bundle
 vectors against their expected verdict and error code; `tests/verification.rs`
 does the same for the 21 verification-receipt vectors
 (`../vectors/verification/manifest.json`), including consistency violations

@@ -76,7 +76,7 @@ schema/                    JSON Schema (2020-12): bundles + verification receipt
 continuity_receipt/        reference implementation (Python, cryptography>=42, trace_shrink, pacmi)
 rust/                      second implementation (verifier crate 0.5.3; cargo test)
 js/                        third implementation (JavaScript / TypeScript verifier 0.1.2)
-vectors/                   80 bundle vectors (0.1-0.6) + 21 verification-receipt vectors
+vectors/                   81 bundle vectors (0.1-0.6) + 21 verification-receipt vectors
 examples/                  worked examples (WM session, gate-lite, claim review, AIC rollback)
 tests/                     conformance, differential, and receiver acceptance test suite
 ```
@@ -130,10 +130,10 @@ curl -s -X POST https://api.whitemagic.dev/erc8004/validate \
 
 ## Test vectors & worked examples
 
-- **80 bundle vectors across three manifests:**
+- **81 bundle vectors across three manifests:**
   - `vectors/manifest.json` (**40 vectors**, human index: [`vectors/INDEX.md`](vectors/INDEX.md)): 0.1 conformance (`01`–`10c`), 0.2 additions (succession records, millisecond timestamps, counterparty attestations, revocation semantics, Merkle provenance, anchor typing), 0.3 additions (offer → accept binding `16`–`16d`, selective disclosure `16e`/`16f`), and 0.4 additions (bound stages `17`–`17j`, mixed-version `18`, negative controls `19`–`21`).
   - `vectors/manifest-0.5.json` (**21 vectors**, human index: [`vectors/INDEX_0.5.md`](vectors/INDEX_0.5.md)): 0.5 local authority, `bwrap`/`landlock` sandbox vocabulary, signed `runner_profile` digests, `state.commitment` integer bounds, and carried agreement bindings (`22`–`23b`).
-  - `vectors/manifest-0.6.json` (**19 vectors**, human index: [`vectors/INDEX_0.6.md`](vectors/INDEX_0.6.md)): 0.6 candidate `authority.grant` rules (`24`–`24j`), `chain_head` sequence/digest/anchor freshness checks (`25a`–`25f`), and W3C AI Agent Memory Interoperability (UC-9 / PACMI) erasure-resurrection and counterfactual vectors (`26_pacmi_erasure_resurrection.json`, `26b`, `26c`).
+  - `vectors/manifest-0.6.json` (**20 vectors**, human index: [`vectors/INDEX_0.6.md`](vectors/INDEX_0.6.md)): 0.6 candidate `authority.grant` rules (`24`–`24j`; schema `#/$defs/body_authority_grant`), `chain_head` sequence/digest/anchor freshness checks (`25a`–`25f`), W3C PACMI T10 erasure-resurrection (`26_pacmi_erasure_resurrection.json`, with `26b`/`26c` counterfactuals), and T9 whole-store rollback / `chain_head` freshness (`27_pacmi_whole_store_rollback.json`).
 - **21 verification-receipt vectors** in `vectors/verification/` (manifest + `INDEX.md`): valid `TRUSTED`/`PROVISIONAL`/`INSUFFICIENT_EVIDENCE` records (errors, reasons, summary), signature/verdict tampering, wrong bundle, bad kind/version/verdict/timestamp/digest/error-codes, consistency violations, and issuer revocation controls.
 - **Worked examples (`examples/`):**
   - [`examples/01_wm_governed_session/`](examples/01_wm_governed_session/) — governed session intake and selective redaction bundles.

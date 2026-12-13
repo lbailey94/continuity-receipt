@@ -121,6 +121,10 @@ The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 | `chain_head.anchored` reuses the anchor type vocabulary and requires a `proof_ref` | `_check_chain_head` | `check_chain_head` | 25f | 25e | Proof verification is the companion tool's job. |
 | `--require-anchor` with a head present but unanchored adds `head_anchor_missing` (PROVISIONAL) | `_check_chain_head` | `check_chain_head` | 25d | — | Anchoring the head is recommended, not required, in the base spec. |
 | Whole-shape pass rejects a non-object `chain_head` as `malformed` | `_check_shape` | `check_shape` | 25a | unit test (`test_head_shape_refused`) | — |
+| `authority.grant` is a 0.6-only body: `grant_id`, `principal` (`self_asserted` or `issuer_verified`), `agent`, nonempty `scope`, `granted_at`; optional `expires_at`, `review_policy` (`none`/`flagged`/`full`), `constraints`, `policy_ref`, `gate_ref` | `_check_06_body` | `check_06_body` | 24 | 24g, 24h, 24i, 24j | Shape only. Principal identity is not resolved. Schema `#/$defs/body_authority_grant`. |
+| Bound 0.6 receipts carrying `authority_ref` resolve to a grant, follow it, are signed by its `agent`, and fall inside its window | `_check_authority` | `check_authority` | 24 | 24b (`missing_authority` → INSUFFICIENT_EVIDENCE), 24c, 24d, 24e, 24f (`authority_unreferenced` → PROVISIONAL) | A grant nothing references is provisional, not fatal. |
+| PACMI T10: erasure-aware `state.commitment` (`erasure_count`, `erased_ids_digest` or `revision`) plus an off-store anchor | `pacmi.evaluate_pacmi` | — | 26 | 26b (high-water only, T10 vulnerable), edited commitment → `bad_signature` | Python PACMI evaluator. The core verifier does not recompute the erased-id set. |
+| PACMI T9: whole-store rollback leaves `chain_head` on an earlier receipt | `_check_chain_head` | `check_chain_head` | 26 (head matches the final receipt) | 27 (`head_mismatch`) | Retargeting the head at the final receipt restores `TRUSTED`. An in-store head that rolls back with the snapshot is the 26c counterfactual. |
 
 ## H. Python experimental local receiver (implementation behavior only)
 
