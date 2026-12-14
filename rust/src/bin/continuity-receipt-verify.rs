@@ -1,23 +1,55 @@
-//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor]`.
+//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH> ...]`.
 //!
 //! Prints the same JSON shape as `python3 -m continuity_receipt.verify` and
 //! exits `0` iff the verdict is `TRUSTED`, else `1`.
 
 use std::process::ExitCode;
 
-use continuity_receipt::verify::{verify_bundle, VerifyResult};
+use continuity_receipt::revocations::load_and_merge;
 use continuity_receipt::strict_json;
-use serde_json::Value;
+use continuity_receipt::verify::{verify_bundle_with_options, VerifyOptions, VerifyResult};
+use serde_json::{json, Value};
 
-const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor]";
+const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH>]";
 
 fn main() -> ExitCode {
     let mut bundle_path: Option<String> = None;
     let mut require_anchor = false;
+    let mut fail_fast = false;
+    let mut eval_time: Option<String> = None;
+    let mut revocation_paths: Vec<String> = Vec::new();
 
-    for argument in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if let Some(value) = argument.strip_prefix("--eval-time=") {
+            eval_time = Some(value.to_string());
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--revocations=") {
+            revocation_paths.push(value.to_string());
+            continue;
+        }
         match argument.as_str() {
             "--require-anchor" => require_anchor = true,
+            "--fail-fast" => fail_fast = true,
+            "--eval-time" => {
+                let Some(value) = args.next() else {
+                    eprintln!(
+                        "continuity-receipt-verify: error: --eval-time needs a value\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                };
+                eval_time = Some(value);
+            }
+            "--revocations" => {
+                let Some(value) = args.next() else {
+                    eprintln!(
+                        "continuity-receipt-verify: error: --revocations needs a value\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                };
+                revocation_paths.push(value);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -30,7 +62,9 @@ fn main() -> ExitCode {
             }
             other => {
                 if bundle_path.is_some() {
-                    eprintln!("continuity-receipt-verify: error: unexpected extra argument: {other}\n{USAGE}");
+                    eprintln!(
+                        "continuity-receipt-verify: error: unexpected extra argument: {other}\n{USAGE}"
+                    );
                     return ExitCode::from(2);
                 }
                 bundle_path = Some(other.to_string());
@@ -41,6 +75,21 @@ fn main() -> ExitCode {
     let Some(path) = bundle_path else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
+    };
+
+    let external = if revocation_paths.is_empty() {
+        None
+    } else {
+        match load_and_merge(&revocation_paths) {
+            Ok(statements) => Some(statements),
+            Err(error) => {
+                print_json(&json!({
+                    "verdict": "INSUFFICIENT_EVIDENCE",
+                    "errors": [{"code": error.code, "detail": error.detail}],
+                }));
+                return ExitCode::from(1);
+            }
+        }
     };
 
     const MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024;
@@ -82,7 +131,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = verify_bundle(&bundle, require_anchor);
+    let result = verify_bundle_with_options(
+        &bundle,
+        &VerifyOptions {
+            require_anchor,
+            fail_fast,
+            eval_time: eval_time.as_deref(),
+            external_revocations: external.as_deref(),
+        },
+    );
     print_result(&result);
     if result.verdict() == "TRUSTED" {
         ExitCode::SUCCESS
@@ -92,7 +149,11 @@ fn main() -> ExitCode {
 }
 
 fn print_result(result: &VerifyResult) {
-    match serde_json::to_string_pretty(&result.as_dict()) {
+    print_json(&result.as_dict());
+}
+
+fn print_json(value: &Value) {
+    match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
         Err(error) => {
             eprintln!("continuity-receipt-verify: error: cannot serialize result: {error}");

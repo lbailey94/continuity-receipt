@@ -11,9 +11,11 @@ pub mod anchor;
 pub mod canon;
 pub mod didkey;
 pub mod disclose;
+pub mod revocations;
 pub mod strict_json;
 pub mod verification;
 pub mod verify;
 
+pub use revocations::{load_and_merge, load_statements, merge_statements, RevocationError};
 pub use verification::{verify_verification_receipt, VerificationReceiptResult};
-pub use verify::{verify_bundle, VerifyResult};
+pub use verify::{verify_bundle, verify_bundle_with_options, VerifyOptions, VerifyResult};

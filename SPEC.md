@@ -291,73 +291,149 @@ it does not recompute the referenced store state, count, `head_digest`, or
 
 ## 7. Verification algorithm and semantics
 
-Checks, in order of exposition. The verifier accumulates every failure and
-derives one verdict from the collected errors and reasons — `UNTRUSTED` if any
-error was recorded, else `INSUFFICIENT_EVIDENCE`, else `PROVISIONAL`, else
-`TRUSTED`:
-1. Parse + schema per record type; canonical bytes reconstructable; envelope
-   `issued_at` is RFC 3339 UTC (0.2: milliseconds allowed).
-2. Chain: `seq` contiguous, `prev` hashes match.
-3. Signatures valid for each issuer. Counterparty attestations (when present)
-   verify under the §4.4 rule; each result is reported individually.
-4. Cross-record consistency: `mandate_ref` present at creation; decision policy
-   version equals authority policy version; settlement amount ≤ run cap;
-   `delivery` precedes `settlement` when `gated_on_delivery`; **termination
-   present**; provenance hash form is `sha256:` or `merkle-sha256:`.
-   **Agreement binding (0.3):** each `agreement.accept.offer_ref` must resolve
-   to an `agreement.offer` receipt present in the bundle (by receipt digest);
-   the accept's `offer_id` and `terms_hash` must equal the offer's; and the
-   accept's `issued_at` must be ≤ the offer's `valid_until`. A missing offer is
-   `INSUFFICIENT_EVIDENCE` (`missing_offer`) — unverifiable, not false; a
-   mismatch is `UNTRUSTED` (`offer_mismatch`); an expired accept is
-   `UNTRUSTED` (`offer_expired`).
-   **Binding carried (0.4):** for 0.4 envelopes, the accept's `offeree` must
-   equal the accept's issuer and the offer's `offeree` (else `UNTRUSTED`,
-   `offeree_mismatch`) and the accept must follow the offer (else `UNTRUSTED`,
-   `accept_before_offer`). Each bound stage (decision, execution,
-   delivery.attestation, settlement) carrying `agreement_ref` must resolve it
-   to a present accept (absent → `INSUFFICIENT_EVIDENCE`,
-   `missing_agreement`), must follow the accept (else `UNTRUSTED`,
-   `agreement_before_accept`), and must be issued by the accept's offeree
-   (else `UNTRUSTED`, `agreement_issuer_mismatch`). The offeree's post-accept
-   bound stages must carry `agreement_ref` (`missing_agreement_ref`) and an
-   accept nothing references is `agreement_unreferenced` — both PROVISIONAL:
-   the linkage evidence is missing, not false.
-5. Revocations (0.2, bundle-level): each statement is self-signed by the key it
-   revokes; a receipt whose issuer key was revoked at or before its
-   `issued_at` fails (`key_revoked`). Receipts issued before revocation remain
-   valid. Statements may also be distributed in external revocation lists
-   (0.3 tooling; identical statement shape, same per-statement signatures,
-   `--revocations` in the reference CLI — implemented in
-   `continuity_receipt/revocations.py`, `verifier-capabilities.json`, and
-   `CONFORMANCE_TABLE.md` §B).
-6. Anchors (optional): if present, the committed digest must match the
-   receipt; anchor metadata, when present, must declare one of the known types
-   (`opentimestamps`, `public-chain`, `custom`); if anchors are absent and the
-   caller required one, note `anchor_missing` (not fatal by default). Proof
-   verification is the companion tool's job (`continuity-receipt-anchor`);
-   this verifier checks shape and digest binding only.
+The verifier executes **12 deterministic stages** in fixed order. By default
+(**exhaustive audit mode**, `fail_fast=false`), every stage runs to completion
+and appends failures to `errors[]` in deterministic stage and index order; the
+verdict is `UNTRUSTED` if `errors` is non-empty, else `INSUFFICIENT_EVIDENCE` if
+`insufficient_reasons` is non-empty, else `PROVISIONAL` if `provisional_reasons`
+is non-empty, else `TRUSTED`.
+
+1. **Envelope preflight & input limits** (plus `eval_time` validation when
+   supplied): validate `eval_time` as RFC 3339 UTC (`malformed` if invalid);
+   bundle must be a JSON object (`malformed`), nesting depth `<= 64`
+   (`nesting_too_deep`), `bundle.spec` in `SUPPORTED_SPECS`
+   (`version_unsupported`), `receipts` non-empty array (`malformed`), and
+   `len(receipts) <= 10,000` (`too_many_receipts`). CLI entrypoints also enforce
+   strict JSON (rejecting duplicate object keys), parser nesting limits, and
+   `<= 8 MiB` (`bundle_too_large`).
+2. **Whole-shape validation:** verify structural types before any semantic
+   check: each receipt, `body`, `issuer`, `disclosure_map`, and `chain_head`
+   must be JSON objects (`malformed`); `anchors` must be a list of objects
+   (`malformed`, `anchor_invalid`); `revocations` must be a list of objects
+   (`bad_revocation`).
+3. **Per-receipt loop (index `0..N-1`):** for each receipt in array order,
+   check `receipt.spec` (`version_unsupported`), `receipt.task_id == bundle.task_id`
+   (`task_mismatch`), `receipt.type` and version-gated type rules
+   (`state.commitment` requires `0.5`/`0.6`, `authority.grant` requires `0.6`;
+   otherwise emit `unknown_type` and skip digest/signature for that receipt,
+   which causes the next receipt's `prev` link to emit `chain_break`),
+   required and 0.5/0.6 body rules (`malformed`), `issued_at` RFC 3339 UTC
+   (`malformed`; if `eval_time` is supplied and `issued_at > eval_time`, append
+   `after_eval_time:<receipt_id>` to `insufficient_reasons`), chain `seq == index`
+   and `prev == expected_prev` (`chain_break`) plus canonical digestability
+   (`malformed`), and Ed25519 issuer signature over the canonical view minus
+   `sig` (`bad_signature`).
+4. **Cross-record consistency:** `session.pass.created` present (`malformed`),
+   `task.decision.policy_version` equals pass `policy_version`
+   (`policy_mismatch`), settlement `amount` and `spend_cap` shape (`malformed`),
+   settlement `<= spend_cap` (`cap_exceeded`), `gated_on_delivery` settlement
+   preceded by `delivery.attestation` (`delivery_before_settlement`), and
+   `task.termination` present (`missing_termination`).
+5. **Agreement binding (0.3 / 0.4):** for each `agreement.accept`, resolve
+   `offer_ref` (`missing_offer:<receipt_id>` -> `INSUFFICIENT_EVIDENCE`),
+   check offer `valid_until` (`malformed`), `offer_id`/`terms_hash` equality
+   (`offer_mismatch`), `accept.issued_at <= valid_until` (`offer_expired`),
+   0.4+ `offeree` non-empty (`malformed`) and `issuer == offeree == offer.offeree`
+   (`offeree_mismatch`), and `accept.issued_at >= offer.issued_at`
+   (`accept_before_offer`). For each 0.4+ bound stage (`task.decision`,
+   `task.execution`, `delivery.attestation`, `settlement`) carrying
+   `agreement_ref`, resolve to a present accept (`missing_agreement:<receipt_id>`
+   -> `INSUFFICIENT_EVIDENCE`), require `bound.issued_at >= accept.issued_at`
+   (`agreement_before_accept`), and require `issuer == accept.offeree`
+   (`agreement_issuer_mismatch`). Completeness checks add
+   `agreement_unreferenced:<receipt_id>` and `missing_agreement_ref:<receipt_id>`
+   to `provisional_reasons`.
+6. **Authority binding (0.6 candidate):** for each 0.6 bound stage carrying
+   `authority_ref`, resolve to a present `authority.grant`
+   (`missing_authority:<receipt_id>` -> `INSUFFICIENT_EVIDENCE`), require
+   `bound.issued_at >= max(grant.issued_at, granted_at)`
+   (`authority_before_grant`), `issuer == grant.agent`
+   (`authority_agent_mismatch`), and `bound.issued_at <= expires_at` when
+   `expires_at` is present (`authority_expired`). Unreferenced grants add
+   `authority_unreferenced:<receipt_id>` to `provisional_reasons`.
+7. **Redactions and erasure:** required body fields may not be redacted
+   (`redacted_required`); disclosed commitments must match
+   `commit_field(salt, value)` (`commit_mismatch`); `erased: true` adds
+   `erased_content:<path>` to `insufficient_reasons`; undisclosed redactions
+   add `redacted_without_disclosure:<path>` to `provisional_reasons`.
+8. **Counterparty attestations:** verify `delivery.attestation`
+   `body.counterparty.attestation` Ed25519 signatures over `attestation_view`
+   (`bad_attestation`); report per-receipt status in `summary.attestations`.
+9. **Provenance form:** `task.decision` `input_provenance.observed_sources_hash`
+   must start with `sha256:` or `merkle-sha256:` (`provenance_invalid`).
+10. **Revocations:** merge and deduplicate bundle `revocations` and external
+    revocation lists (`continuity_receipt/revocations.py`, `--revocations`).
+    All statement signatures are verified fail-closed (`bad_revocation`).
+    When `eval_time` is supplied, verified statements are filtered to
+    `revoked_at <= eval_time` (recording `revocations_applied` and
+    `revocations_total` in `summary.evaluation`). Any receipt issued at or
+    after an applied revocation (`issued_at >= revoked_at`) fails with
+    `key_revoked`.
+11. **Anchors:** when anchors are absent and `require_anchor` is true, add
+    `anchor_missing` to `provisional_reasons`. When present, verify target
+    receipt digest equality and anchor metadata type enum (`opentimestamps`,
+    `public-chain`, `custom`; otherwise `anchor_invalid`). Proof verification
+    is the companion tool's job (`continuity-receipt-anchor`).
+12. **Chain head (0.6 candidate):** when `chain_head` is present, verify `seq`,
+    `receipt_id`, and `digest` against the final receipt (`head_mismatch`),
+    and validate optional `chain_head.anchored` (`head_anchor_invalid`, or
+    `head_anchor_missing` in `provisional_reasons` under `require_anchor`).
+
+### Audit modes, `eval_time`, and multi-code manifests
+
+- **Exhaustive mode (`fail_fast=false`, default):** runs all 12 stages and
+  emits the complete ordered multiset of error codes in `errors[]`; `"fail_fast"`
+  is omitted from `summary`.
+- **Fail-fast mode (`fail_fast=true`, CLI `--fail-fast`):** stops immediately
+  after the first fatal error (`len(errors) == 1`, matching `primary_code`),
+  sets `summary["fail_fast"] = true`, populates standard summary fields when
+  receipts are parseable, and returns `UNTRUSTED`.
+- **Snapshot replay (`eval_time`, CLI `--eval-time <RFC3339-UTC>`):** validates
+  `eval_time` via RFC 3339 UTC (`malformed` if invalid), records
+  `summary["evaluation"] = {"eval_time": eval_time}` (plus
+  `"revocations_applied"` and `"revocations_total"` when revocations are
+  checked), filters revocation statements to `revoked_at <= eval_time` after
+  verifying all statement signatures fail-closed, and records
+  `after_eval_time:<receipt_id>` in `insufficient_reasons` for any receipt with
+  `issued_at > eval_time`.
+- **Manifest error contract (`expected_codes` vs `primary_code` / `expected_code`):**
+  every vector manifest (`manifest.json`, `manifest-0.5.json`,
+  `manifest-0.6.json`) retains `expected_code` and adds `primary_code` (equal
+  to `expected_code`, the first error emitted in stage order / fail-fast) and
+  `expected_codes` (the exact ordered multiset emitted in exhaustive mode; `[]`
+  for non-`UNTRUSTED`). Across the 80-vector corpus, 7 vectors emit multiple
+  ordered codes:
+  - `03_tampered_body.json`: `["bad_signature", "chain_break"]`
+  - `14a_revoked_key.json`: `["key_revoked", "key_revoked", "key_revoked", "key_revoked"]` (4 receipts)
+  - `17b_offeree_mismatch.json`: `["offeree_mismatch", "agreement_issuer_mismatch"]`
+  - `22f_legacy_state_type.json`: `["unknown_type", "chain_break"]`
+  - `24c_authority_before_grant.json`: `["authority_before_grant", "authority_before_grant"]` (2 bound receipts)
+  - `24e_authority_agent_mismatch.json`: `["authority_agent_mismatch", "authority_agent_mismatch"]` (2 bound receipts)
+  - `24g_legacy_authority_type.json`: `["unknown_type", "chain_break"]`
 
 Output semantics (IETF CTQ-aligned):
 `TRUSTED` (all checks pass), `PROVISIONAL` (structure intact; some optional
 evidence missing/redacted), `INSUFFICIENT_EVIDENCE` (cannot verify — not the
 same as false), `UNTRUSTED` (a checked claim failed: bad signature, chain
-break, cap exceeded, missing termination for a "completed" claim).
+break, cap exceeded, revocation, missing termination for a "completed" claim).
 
 Error codes: `malformed`, `unknown_type`, `bad_signature`, `chain_break`,
 `task_mismatch`, `policy_mismatch`, `cap_exceeded`,
 `delivery_before_settlement`, `missing_termination`, `anchor_invalid`,
-`redacted_required`, `commit_mismatch`, `version_unsupported`;
+`redacted_required`, `commit_mismatch`, `version_unsupported`,
+`too_many_receipts`, `nesting_too_deep`, `bundle_too_large`;
 0.2 adds `bad_attestation`, `bad_revocation`, `key_revoked`,
 `provenance_invalid`; 0.3 adds `offer_mismatch`, `offer_expired`; 0.4 adds
 `offeree_mismatch`, `accept_before_offer`, `agreement_before_accept`,
-`agreement_issuer_mismatch` (`missing_offer` and `missing_agreement` are
-insufficient-evidence reasons, not errors; `agreement_unreferenced` and
-`missing_agreement_ref` are PROVISIONAL reasons). 0.5 adds no new error
-codes; its vocabulary and shape failures are reported as `malformed`. The 0.6
-candidate adds `authority_before_grant`, `authority_agent_mismatch`,
-`authority_expired`, `head_mismatch`, and `head_anchor_invalid`
-(experimental; `schema/continuity-receipt-0.6.schema.json`, `CONFORMANCE_TABLE.md` §G).
+`agreement_issuer_mismatch` (`missing_offer`, `missing_agreement`, and
+`after_eval_time` under `--eval-time` are insufficient-evidence reasons, not
+errors; `agreement_unreferenced` and `missing_agreement_ref` are PROVISIONAL
+reasons). 0.5 adds no new error codes; its vocabulary and shape failures are
+reported as `malformed`. The 0.6 candidate adds `authority_before_grant`,
+`authority_agent_mismatch`, `authority_expired`, `head_mismatch`, and
+`head_anchor_invalid` (`missing_authority` is an insufficient-evidence reason;
+`authority_unreferenced` and `head_anchor_missing` are PROVISIONAL reasons;
+`schema/continuity-receipt-0.6.schema.json`, `CONFORMANCE_TABLE.md` §G).
 
 ## 8. Interop mapping (informative)
 

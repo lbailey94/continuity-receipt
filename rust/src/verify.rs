@@ -115,6 +115,7 @@ fn check_05_body(
     record_type: &str,
     body: &Map<String, Value>,
     receipt_id: Option<&Value>,
+    fail_fast: bool,
 ) {
     let mut bad = Vec::new();
     match record_type {
@@ -171,7 +172,23 @@ fn check_05_body(
     }
     for detail in bad {
         fatal(result, "malformed", detail, receipt_id);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
+}
+
+/// Options controlling bundle verification (`verify_bundle_with_options`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions<'a> {
+    pub require_anchor: bool,
+    pub fail_fast: bool,
+    pub eval_time: Option<&'a str>,
+    pub external_revocations: Option<&'a [Value]>,
+}
+
+fn stopped(result: &VerifyResult, fail_fast: bool) -> bool {
+    fail_fast && !result.errors.is_empty()
 }
 
 /// One structured verification failure.
@@ -275,12 +292,16 @@ fn check_06_body(
     record_type: &str,
     body: &Map<String, Value>,
     receipt_id: Option<&Value>,
+    fail_fast: bool,
 ) {
     if record_type != "authority.grant" {
         return;
     }
     if body.get("grant_id").and_then(Value::as_str).map_or(true, str::is_empty) {
         fatal(result, "malformed", "grant_id must be nonempty text".to_string(), receipt_id);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     let principal_ok = body
         .get("principal")
@@ -302,9 +323,15 @@ fn check_06_body(
             "principal must name an id and an assurance of self_asserted or issuer_verified".to_string(),
             receipt_id,
         );
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if body.get("agent").and_then(Value::as_str).map_or(true, str::is_empty) {
         fatal(result, "malformed", "agent must be a nonempty identifier".to_string(), receipt_id);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     let scope_ok = body.get("scope").and_then(Value::as_array).is_some_and(|items| {
         !items.is_empty()
@@ -319,6 +346,9 @@ fn check_06_body(
             "scope must be a nonempty list of nonempty strings".to_string(),
             receipt_id,
         );
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if !validate_timestamp(body.get("granted_at")) {
         fatal(
@@ -327,6 +357,9 @@ fn check_06_body(
             "granted_at must be an RFC 3339 UTC timestamp".to_string(),
             receipt_id,
         );
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if let Some(expires) = body.get("expires_at").filter(|value| !value.is_null()) {
         if !validate_timestamp(Some(expires)) {
@@ -336,12 +369,18 @@ fn check_06_body(
                 "expires_at must be an RFC 3339 UTC timestamp".to_string(),
                 receipt_id,
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
         } else if let (Some(granted), Some(expires_at)) = (
             body.get("granted_at").and_then(Value::as_str).and_then(parse_timestamp),
             expires.as_str().and_then(parse_timestamp),
         ) {
             if expires_at <= granted {
                 fatal(result, "malformed", "expires_at must follow granted_at".to_string(), receipt_id);
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
     }
@@ -356,6 +395,9 @@ fn check_06_body(
             "review_policy must be none, flagged, or full".to_string(),
             receipt_id,
         );
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if body
         .get("constraints")
@@ -363,6 +405,9 @@ fn check_06_body(
         .is_some_and(|value| !value.is_object())
     {
         fatal(result, "malformed", "constraints must be an object".to_string(), receipt_id);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if body
         .get("policy_ref")
@@ -370,6 +415,9 @@ fn check_06_body(
         .is_some_and(|value| !prefixed_hex(Some(value), "sha256:"))
     {
         fatal(result, "malformed", "policy_ref must be a sha256 digest".to_string(), receipt_id);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
     if body.get("gate_ref").and_then(Value::as_str).is_some_and(str::is_empty) {
         fatal(result, "malformed", "gate_ref must be nonempty text".to_string(), receipt_id);
@@ -416,7 +464,12 @@ fn depth_exceeded(value: &Value, limit: usize) -> bool {
 /// Whole-shape validation before any semantic check (mirrors Python
 /// `_check_shape`): structural violations are recorded up front so every
 /// later pass can rely on shape.
-fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, receipts: &[Value]) {
+fn check_shape(
+    result: &mut VerifyResult,
+    bundle_object: &Map<String, Value>,
+    receipts: &[Value],
+    fail_fast: bool,
+) {
     for (index, receipt) in receipts.iter().enumerate() {
         let Some(record) = receipt.as_object() else {
             fatal(
@@ -425,23 +478,38 @@ fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, re
                 format!("receipt {index} is not an object"),
                 None,
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
             continue;
         };
         let receipt_id = record.get("receipt_id").filter(|value| value.is_string());
         if !record.get("body").map(Value::is_object).unwrap_or(false) {
             fatal(result, "malformed", "body is not an object", receipt_id);
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
         if !record.get("issuer").map(Value::is_object).unwrap_or(false) {
             fatal(result, "malformed", "issuer is not an object", receipt_id);
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
     if let Some(anchors) = bundle_object.get("anchors") {
         if !anchors.is_null() && !anchors.is_array() {
             fatal(result, "malformed", "anchors is not a list", None);
+            if stopped(result, fail_fast) {
+                return;
+            }
         } else if let Some(items) = anchors.as_array() {
             for anchor in items {
                 if !anchor.is_object() {
                     fatal(result, "anchor_invalid", "anchor entry is not an object", None);
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
                 }
             }
         }
@@ -449,6 +517,9 @@ fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, re
     if let Some(revocations) = bundle_object.get("revocations") {
         if !revocations.is_null() && !revocations.is_array() {
             fatal(result, "bad_revocation", "revocations must be a list", None);
+            if stopped(result, fail_fast) {
+                return;
+            }
         } else if let Some(items) = revocations.as_array() {
             for statement in items {
                 if !statement.is_object() {
@@ -458,6 +529,9 @@ fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, re
                         "revocation statements must be objects",
                         None,
                     );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
                 }
             }
         }
@@ -465,6 +539,9 @@ fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, re
     if let Some(disclosure) = bundle_object.get("disclosure_map") {
         if !disclosure.is_null() && !disclosure.is_object() {
             fatal(result, "malformed", "disclosure_map is not an object", None);
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
     if let Some(chain_head) = bundle_object.get("chain_head") {
@@ -474,13 +551,92 @@ fn check_shape(result: &mut VerifyResult, bundle_object: &Map<String, Value>, re
     }
 }
 
+fn finish_result(
+    mut result: VerifyResult,
+    options: &VerifyOptions<'_>,
+    receipts: Option<&[Value]>,
+    eval_valid: bool,
+) -> VerifyResult {
+    if let Some(receipts) = receipts {
+        let mut summary = build_summary(receipts);
+        let extras = std::mem::take(&mut result.summary);
+        for (key, value) in extras {
+            summary.insert(key, value);
+        }
+        result.summary = summary;
+    }
+    if eval_valid {
+        if let Some(ts) = options.eval_time {
+            let entry = result
+                .summary
+                .entry("evaluation".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("eval_time".to_string(), Value::String(ts.to_string()));
+            }
+        }
+    }
+    if options.fail_fast {
+        result
+            .summary
+            .insert("fail_fast".to_string(), Value::Bool(true));
+    }
+    result
+}
+
 /// Verify a parsed bundle (Python `verify_bundle`).
 pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
+    verify_bundle_with_options(
+        bundle,
+        &VerifyOptions {
+            require_anchor,
+            ..Default::default()
+        },
+    )
+}
+
+/// Helper for `fail_fast` early exits: extract `receipts` for standard summary
+/// population when the bundle is a non-deep object with `1..=MAX_RECEIPTS`.
+fn parseable_receipts(bundle: &Value) -> Option<&[Value]> {
+    const MAX_NESTING_DEPTH: usize = 64;
+    const MAX_RECEIPTS: usize = 10_000;
+    let obj = bundle.as_object()?;
+    if depth_exceeded(bundle, MAX_NESTING_DEPTH) {
+        return None;
+    }
+    obj.get("receipts")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty() && items.len() <= MAX_RECEIPTS)
+        .map(Vec::as_slice)
+}
+
+/// Verify a parsed bundle with full evaluation options (`fail_fast`,
+/// `eval_time`, `external_revocations`, `require_anchor`).
+pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -> VerifyResult {
     let mut result = VerifyResult::default();
+    let fail_fast = options.fail_fast;
+
+    let eval_dt: Option<Timestamp> = if let Some(ts) = options.eval_time {
+        if let Some(parsed) = parse_timestamp(ts) {
+            Some(parsed)
+        } else {
+            fatal(
+                &mut result,
+                "malformed",
+                format!("eval_time not RFC 3339 UTC: {}", py_repr(Some(&Value::String(ts.to_string())))),
+                None,
+            );
+            let receipts = if fail_fast { parseable_receipts(bundle) } else { None };
+            return finish_result(result, options, receipts, false);
+        }
+    } else {
+        None
+    };
+    let eval_valid = options.eval_time.is_some();
 
     let Some(bundle_object) = bundle.as_object() else {
         fatal(&mut result, "malformed", "bundle is not an object", None);
-        return result;
+        return finish_result(result, options, None, eval_valid);
     };
 
     const MAX_NESTING_DEPTH: usize = 64;
@@ -491,9 +647,10 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
             format!("bundle nesting exceeds depth {MAX_NESTING_DEPTH}"),
             None,
         );
-        return result;
+        return finish_result(result, options, None, eval_valid);
     }
 
+    const MAX_RECEIPTS: usize = 10_000;
     if !spec_supported(bundle_object.get("spec")) {
         fatal(
             &mut result,
@@ -501,7 +658,16 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
             format!("spec={}", py_repr(bundle_object.get("spec"))),
             None,
         );
-        return result;
+        let receipts = if fail_fast {
+            bundle_object
+                .get("receipts")
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty() && items.len() <= MAX_RECEIPTS)
+                .map(Vec::as_slice)
+        } else {
+            None
+        };
+        return finish_result(result, options, receipts, eval_valid);
     }
 
     let Some(receipts) = bundle_object
@@ -510,10 +676,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
         .filter(|items| !items.is_empty())
     else {
         fatal(&mut result, "malformed", "bundle has no receipts", None);
-        return result;
+        return finish_result(result, options, None, eval_valid);
     };
 
-    const MAX_RECEIPTS: usize = 10_000;
     if receipts.len() > MAX_RECEIPTS {
         fatal(
             &mut result,
@@ -521,7 +686,7 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
             format!("{} receipts exceeds limit {MAX_RECEIPTS}", receipts.len()),
             None,
         );
-        return result;
+        return finish_result(result, options, None, eval_valid);
     }
 
     // Missing and explicit-null compare equal here, as Python's dict.get does.
@@ -531,7 +696,10 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
     let mut expected_prev: Option<String> = None;
     let mut type_by_seq: BTreeMap<usize, String> = BTreeMap::new();
 
-    check_shape(&mut result, bundle_object, receipts);
+    check_shape(&mut result, bundle_object, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
 
     for (index, receipt) in receipts.iter().enumerate() {
         let Some(record) = receipt.as_object() else {
@@ -546,6 +714,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 format!("receipt spec={}", py_repr(record.get("spec"))),
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
         if record.get("task_id").filter(|value| !value.is_null()) != task_id {
             fatal(
@@ -554,6 +725,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 "receipt task_id != bundle task_id",
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
 
         let record_type = record.get("type").and_then(Value::as_str);
@@ -565,6 +739,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 format!("type={}", py_repr(record.get("type"))),
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
             continue;
         };
         type_by_seq.insert(index, record_type.to_string());
@@ -591,12 +768,21 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 format!("missing body fields [{listed}]"),
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
         if matches!(record.get("spec").and_then(Value::as_str), Some("continuity-receipt/0.5" | "continuity-receipt/0.6")) {
-            check_05_body(&mut result, record_type, body, receipt_id);
+            check_05_body(&mut result, record_type, body, receipt_id, fail_fast);
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
         if record.get("spec").and_then(Value::as_str) == Some("continuity-receipt/0.6") {
-            check_06_body(&mut result, record_type, body, receipt_id);
+            check_06_body(&mut result, record_type, body, receipt_id, fail_fast);
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
 
         if !validate_timestamp(record.get("issued_at")) {
@@ -609,6 +795,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 ),
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
 
         if !seq_matches(record.get("seq"), index) {
@@ -618,6 +807,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 format!("seq {} != position {index}", py_str(record.get("seq"))),
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
         let prev = record.get("prev").filter(|value| !value.is_null());
         let prev_matches = match (prev, expected_prev.as_deref()) {
@@ -632,6 +824,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 "prev digest mismatch",
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
         }
 
         match receipt_digest(record) {
@@ -643,6 +838,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                     format!("canonicalization failed: {error}"),
                     receipt_id,
                 );
+                if stopped(&result, fail_fast) {
+                    return finish_result(result, options, Some(receipts), eval_valid);
+                }
                 expected_prev = None;
                 continue;
             }
@@ -661,6 +859,9 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                 "missing or unsupported sig",
                 receipt_id,
             );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
             continue;
         }
         let issuer = record
@@ -684,46 +885,80 @@ pub fn verify_bundle(bundle: &Value, require_anchor: bool) -> VerifyResult {
                         "signature does not verify",
                         receipt_id,
                     );
+                    if stopped(&result, fail_fast) {
+                        return finish_result(result, options, Some(receipts), eval_valid);
+                    }
                 }
             }
-            Err(error) => fatal(
-                &mut result,
-                "malformed",
-                format!("canonicalization failed: {error}"),
-                receipt_id,
-            ),
+            Err(error) => {
+                fatal(
+                    &mut result,
+                    "malformed",
+                    format!("canonicalization failed: {error}"),
+                    receipt_id,
+                );
+                if stopped(&result, fail_fast) {
+                    return finish_result(result, options, Some(receipts), eval_valid);
+                }
+            }
         }
     }
 
-    check_cross_record(&mut result, receipts, &type_by_seq);
-    check_agreements(&mut result, receipts);
-    check_authority(&mut result, receipts);
+    check_cross_record(&mut result, receipts, &type_by_seq, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_agreements(&mut result, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_authority(&mut result, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
     check_redactions(
         &mut result,
         receipts,
         bundle_object
             .get("disclosure_map")
             .and_then(Value::as_object),
+        fail_fast,
     );
-    check_attestations(&mut result, receipts);
-    check_provenance(&mut result, receipts);
-    check_revocations(&mut result, bundle_object, receipts);
-    check_anchors(&mut result, bundle_object, receipts, require_anchor);
-    check_chain_head(&mut result, bundle_object, receipts, require_anchor);
-
-    let summary = build_summary(receipts, &type_by_seq);
-    let extras = std::mem::take(&mut result.summary);
-    result.summary = summary;
-    for (key, value) in extras {
-        result.summary.insert(key, value);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
     }
-    result
+    check_attestations(&mut result, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_provenance(&mut result, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_revocations(&mut result, bundle_object, receipts, options, eval_dt);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_anchors(&mut result, bundle_object, receipts, options.require_anchor, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_chain_head(&mut result, bundle_object, receipts, options.require_anchor);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    if let Some(cutoff) = eval_dt {
+        check_eval_time(&mut result, receipts, cutoff);
+    }
+
+    finish_result(result, options, Some(receipts), eval_valid)
 }
 
 fn check_cross_record(
     result: &mut VerifyResult,
     receipts: &[Value],
     type_by_seq: &BTreeMap<usize, String>,
+    fail_fast: bool,
 ) {
     let pass_receipts: Vec<&Map<String, Value>> = receipts
         .iter()
@@ -763,6 +998,9 @@ fn check_cross_record(
                 ),
                 receipt.get("receipt_id"),
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
 
@@ -774,6 +1012,9 @@ fn check_cross_record(
             "pass spend_cap is not an object",
             pass_receipts[0].get("receipt_id"),
         );
+        if stopped(result, fail_fast) {
+            return;
+        }
         spend_cap = None;
     }
     let settlement_indexes: Vec<usize> = type_by_seq
@@ -802,6 +1043,9 @@ fn check_cross_record(
                 "settlement amount is not an object",
                 settlement.get("receipt_id"),
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
             continue;
         }
         if let Some(cap) = spend_cap {
@@ -821,6 +1065,9 @@ fn check_cross_record(
                             "settlement amount is not numeric",
                             settlement.get("receipt_id"),
                         );
+                        if stopped(result, fail_fast) {
+                            return;
+                        }
                         false
                     }
                 }
@@ -838,6 +1085,9 @@ fn check_cross_record(
                     ),
                     settlement.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
         if py_truthy(body.get("gated_on_delivery")) {
@@ -850,6 +1100,9 @@ fn check_cross_record(
                     "gated settlement recorded before any delivery attestation",
                     settlement.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
     }
@@ -874,9 +1127,10 @@ fn check_cross_record(
 /// `missing_offer`). A present offer with a different `offer_id`/`terms_hash`
 /// is `offer_mismatch`; an accept issued after `valid_until` is
 /// `offer_expired`.
-fn check_agreements(result: &mut VerifyResult, receipts: &[Value]) {
+fn check_agreements(result: &mut VerifyResult, receipts: &[Value], fail_fast: bool) {
     let mut offers: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
     let mut accepts: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+    let mut accept_list: Vec<&Map<String, Value>> = Vec::new();
     for receipt in receipts.iter().filter_map(Value::as_object) {
         match receipt.get("type").and_then(Value::as_str) {
             Some("agreement.offer") => {
@@ -885,6 +1139,7 @@ fn check_agreements(result: &mut VerifyResult, receipts: &[Value]) {
                 }
             }
             Some("agreement.accept") => {
+                accept_list.push(receipt);
                 if let Ok(digest) = receipt_digest(receipt) {
                     accepts.insert(digest, receipt);
                 }
@@ -893,8 +1148,11 @@ fn check_agreements(result: &mut VerifyResult, receipts: &[Value]) {
         }
     }
 
-    for accept in accepts.values() {
-        check_accept(result, accept, &offers);
+    for accept in accept_list {
+        check_accept(result, accept, &offers, fail_fast);
+        if stopped(result, fail_fast) {
+            return;
+        }
     }
 
     let mut referenced: BTreeSet<String> = BTreeSet::new();
@@ -950,6 +1208,9 @@ fn check_agreements(result: &mut VerifyResult, receipts: &[Value]) {
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
         let issuer_id = receipt
@@ -965,22 +1226,29 @@ fn check_agreements(result: &mut VerifyResult, receipts: &[Value]) {
                     format!("bound receipt issuer {issuer_id:?} is not the offeree"),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
     }
 
-    check_agreement_completeness(result, receipts, &accepts, &referenced);
+    if !accepts.is_empty() {
+        check_agreement_completeness(result, receipts, &accepts, &referenced);
+    }
 }
 
 /// 0.3 offer resolution plus the 0.4 offeree and chronology rules.
-fn check_authority(result: &mut VerifyResult, receipts: &[Value]) {
+fn check_authority(result: &mut VerifyResult, receipts: &[Value], fail_fast: bool) {
     let mut grants: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+    let mut grant_order: Vec<(String, &Map<String, Value>)> = Vec::new();
     for receipt in receipts.iter().filter_map(Value::as_object) {
         if receipt.get("type").and_then(Value::as_str) != Some("authority.grant") {
             continue;
         }
         if let Ok(digest) = receipt_digest(receipt) {
-            grants.insert(digest, receipt);
+            grants.insert(digest.clone(), receipt);
+            grant_order.push((digest, receipt));
         }
     }
 
@@ -1045,6 +1313,9 @@ fn check_authority(result: &mut VerifyResult, receipts: &[Value]) {
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
         let issuer_id = receipt
@@ -1070,6 +1341,9 @@ fn check_authority(result: &mut VerifyResult, receipts: &[Value]) {
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
         let expires = grant_body
@@ -1091,12 +1365,15 @@ fn check_authority(result: &mut VerifyResult, receipts: &[Value]) {
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
     }
 
-    for (digest, grant) in grants.iter() {
-        if !referenced.contains(digest) {
+    for (digest, grant) in grant_order {
+        if !referenced.contains(&digest) {
             result.provisional_reasons.push(format!(
                 "authority_unreferenced:{}",
                 grant.get("receipt_id").and_then(Value::as_str).unwrap_or("")
@@ -1109,6 +1386,7 @@ fn check_accept(
     result: &mut VerifyResult,
     receipt: &Map<String, Value>,
     offers: &BTreeMap<String, &Map<String, Value>>,
+    fail_fast: bool,
 ) {
     let Some(body) = receipt.get("body").and_then(Value::as_object) else {
         return;
@@ -1170,6 +1448,9 @@ fn check_accept(
                 ),
                 receipt.get("receipt_id"),
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
     if !matches!(receipt.get("spec").and_then(Value::as_str), Some("continuity-receipt/0.4" | "continuity-receipt/0.5" | "continuity-receipt/0.6")) {
@@ -1182,12 +1463,17 @@ fn check_accept(
         .and_then(|issuer| issuer.get("id"))
         .and_then(Value::as_str);
     match offeree {
-        None | Some("") => fatal(
-            result,
-            "malformed",
-            format!("accept offeree is not a string: {}", py_repr(body.get("offeree"))),
-            receipt.get("receipt_id"),
-        ),
+        None | Some("") => {
+            fatal(
+                result,
+                "malformed",
+                format!("accept offeree is not a string: {}", py_repr(body.get("offeree"))),
+                receipt.get("receipt_id"),
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
         Some(offeree) => {
             if issuer_id != Some(offeree)
                 || offer_body.get("offeree").and_then(Value::as_str) != Some(offeree)
@@ -1200,6 +1486,9 @@ fn check_accept(
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, fail_fast) {
+                    return;
+                }
             }
         }
     }
@@ -1306,6 +1595,7 @@ fn check_redactions(
     result: &mut VerifyResult,
     receipts: &[Value],
     disclosure_map: Option<&Map<String, Value>>,
+    fail_fast: bool,
 ) {
     let root = Value::Array(receipts.to_vec());
     let mut redactions: Vec<(String, &Map<String, Value>)> = Vec::new();
@@ -1319,6 +1609,9 @@ fn check_redactions(
                 format!("required field redacted at {path}"),
                 None,
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
             continue;
         }
         if let Some(entry) = disclosure_map
@@ -1340,6 +1633,9 @@ fn check_redactions(
                         format!("commit mismatch at {path}"),
                         None,
                     );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
                 }
                 continue;
             }
@@ -1404,7 +1700,7 @@ pub(crate) fn required_field_for_path(path: &str, receipts: &[Value]) -> Option<
 
 /// 0.2: counterparty attestations are verified per-signature and reported.
 /// Absence is reported in the summary but does not change the verdict.
-fn check_attestations(result: &mut VerifyResult, receipts: &[Value]) {
+fn check_attestations(result: &mut VerifyResult, receipts: &[Value], fail_fast: bool) {
     let mut seen: Vec<Value> = Vec::new();
     for receipt in receipts.iter().filter_map(Value::as_object) {
         if receipt.get("type").and_then(Value::as_str) != Some("delivery.attestation") {
@@ -1485,6 +1781,9 @@ fn check_attestations(result: &mut VerifyResult, receipts: &[Value]) {
                 "counterparty attestation does not verify",
                 receipt.get("receipt_id"),
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
     if !seen.is_empty() {
@@ -1507,7 +1806,7 @@ fn attestation_view(body: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// 0.2: `observed_sources_hash` is a flat sha256 or a merkle-sha256 root.
-fn check_provenance(result: &mut VerifyResult, receipts: &[Value]) {
+fn check_provenance(result: &mut VerifyResult, receipts: &[Value], fail_fast: bool) {
     for receipt in receipts.iter().filter_map(Value::as_object) {
         if receipt.get("type").and_then(Value::as_str) != Some("task.decision") {
             continue;
@@ -1544,30 +1843,88 @@ fn check_provenance(result: &mut VerifyResult, receipts: &[Value]) {
                 ),
                 receipt.get("receipt_id"),
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
 }
 
-/// 0.2: bundle-level revocation statements, self-signed by the revoked key.
+/// 0.2: bundle-level and external revocation statements, self-signed by the revoked key.
 ///
 /// A receipt is `UNTRUSTED` (`key_revoked`) when its issuer key was revoked at
 /// or before the receipt's `issued_at`; receipts before revocation remain
 /// valid, and invalid statements are themselves an error (fail-closed).
-fn check_revocations(result: &mut VerifyResult, bundle: &Map<String, Value>, receipts: &[Value]) {
-    let raw = bundle.get("revocations");
-    if !py_truthy(raw) {
-        return;
-    }
-    let Some(statements) = raw.and_then(Value::as_array) else {
-        return;
+fn check_revocations(
+    result: &mut VerifyResult,
+    bundle: &Map<String, Value>,
+    receipts: &[Value],
+    options: &VerifyOptions<'_>,
+    eval_dt: Option<Timestamp>,
+) {
+    let bundle_slice: &[Value] = match bundle.get("revocations") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(items)) => {
+            if items.iter().any(|statement| !statement.is_object()) {
+                return;
+            }
+            items.as_slice()
+        }
+        Some(_) => return,
     };
-    if statements.iter().any(|statement| !statement.is_object()) {
+    if bundle_slice.is_empty() && options.external_revocations.is_none() {
         return;
     }
 
-    let (revoked, statement_errors) = verify_revocation_statements(statements);
-    result.errors.extend(statement_errors);
+    let mut groups: Vec<&[Value]> = Vec::new();
+    if !bundle_slice.is_empty() {
+        groups.push(bundle_slice);
+    }
+    if let Some(external) = options.external_revocations {
+        groups.push(external);
+    }
+    let merged = crate::revocations::merge_statements(groups);
+    let (revoked, statement_errors) = verify_revocation_statements(&merged);
+    if !statement_errors.is_empty() {
+        if options.fail_fast {
+            if let Some(first) = statement_errors.into_iter().next() {
+                result.errors.push(first);
+            }
+            return;
+        }
+        result.errors.extend(statement_errors);
+    }
+
     let checked = revoked.len();
+    let total = merged.len();
+    let active_revoked: Vec<(String, Timestamp)> = match eval_dt {
+        Some(cutoff) => revoked
+            .into_iter()
+            .filter(|(_, revoked_at)| *revoked_at <= cutoff)
+            .collect(),
+        None => revoked,
+    };
+    let applied = active_revoked.len();
+
+    if let Some(ts) = options.eval_time {
+        let mut eval_map = Map::new();
+        eval_map.insert("eval_time".to_string(), Value::String(ts.to_string()));
+        eval_map.insert("revocations_applied".to_string(), Value::from(applied));
+        eval_map.insert("revocations_total".to_string(), Value::from(total));
+        result
+            .summary
+            .insert("evaluation".to_string(), Value::Object(eval_map));
+    }
+    if !merged.is_empty() {
+        result
+            .summary
+            .insert("revocations_checked".to_string(), Value::from(checked));
+    }
+    if let Some(external) = options.external_revocations {
+        result
+            .summary
+            .insert("revocations_external".to_string(), Value::from(external.len()));
+    }
 
     for receipt in receipts.iter().filter_map(Value::as_object) {
         let key_id = receipt
@@ -1586,7 +1943,7 @@ fn check_revocations(result: &mut VerifyResult, bundle: &Map<String, Value>, rec
         else {
             continue;
         };
-        for (revoked_key, revoked_at) in &revoked {
+        for (revoked_key, revoked_at) in &active_revoked {
             if revoked_key == key_id && issued_timestamp >= *revoked_at {
                 fatal(
                     result,
@@ -1597,12 +1954,12 @@ fn check_revocations(result: &mut VerifyResult, bundle: &Map<String, Value>, rec
                     ),
                     receipt.get("receipt_id"),
                 );
+                if stopped(result, options.fail_fast) {
+                    return;
+                }
             }
         }
     }
-    result
-        .summary
-        .insert("revocations_checked".to_string(), Value::from(checked));
 }
 
 /// Verify self-signed revocation statements (0.2 §7.5), shared by the bundle
@@ -1692,6 +2049,7 @@ fn check_anchors(
     bundle: &Map<String, Value>,
     receipts: &[Value],
     require_anchor: bool,
+    fail_fast: bool,
 ) {
     let anchors = bundle.get("anchors");
     if !py_truthy(anchors) {
@@ -1731,6 +2089,9 @@ fn check_anchors(
                 format!("anchor invalid for {}", py_str(target)),
                 None,
             );
+            if stopped(result, fail_fast) {
+                return;
+            }
             continue;
         }
         let meta = anchor_object
@@ -1755,6 +2116,9 @@ fn check_anchors(
                         format!("unknown anchor type: {rendered}"),
                         None,
                     );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
                 }
             }
         }
@@ -1767,6 +2131,27 @@ fn check_anchors(
     result
         .summary
         .insert("anchors".to_string(), Value::Array(summary_kinds));
+}
+
+fn check_eval_time(result: &mut VerifyResult, receipts: &[Value], eval_dt: Timestamp) {
+    for receipt in receipts.iter().filter_map(Value::as_object) {
+        let Some(issued_at) = receipt
+            .get("issued_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp)
+        else {
+            continue;
+        };
+        if issued_at > eval_dt {
+            let rid = receipt
+                .get("receipt_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            result
+                .insufficient_reasons
+                .push(format!("after_eval_time:{rid}"));
+        }
+    }
 }
 
 /// 0.6 `chain_head`: optional bundle-level commitment to the final receipt.
@@ -1864,7 +2249,7 @@ fn find_receipt_by_id<'a>(
     found
 }
 
-fn build_summary(receipts: &[Value], type_by_seq: &BTreeMap<usize, String>) -> Map<String, Value> {
+fn build_summary(receipts: &[Value]) -> Map<String, Value> {
     let mut summary = Map::new();
     summary.insert("receipts".to_string(), Value::from(receipts.len()));
     summary.insert(
@@ -1895,17 +2280,19 @@ fn build_summary(receipts: &[Value], type_by_seq: &BTreeMap<usize, String>) -> M
     summary.insert(
         "terminated".to_string(),
         Value::Bool(
-            type_by_seq
-                .values()
-                .any(|record_type| record_type == "task.termination"),
+            receipts
+                .iter()
+                .filter_map(Value::as_object)
+                .any(|record| record.get("type").and_then(Value::as_str) == Some("task.termination")),
         ),
     );
     summary.insert(
         "settled".to_string(),
         Value::Bool(
-            type_by_seq
-                .values()
-                .any(|record_type| record_type == "settlement"),
+            receipts
+                .iter()
+                .filter_map(Value::as_object)
+                .any(|record| record.get("type").and_then(Value::as_str) == Some("settlement")),
         ),
     );
     summary

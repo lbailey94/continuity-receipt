@@ -46,8 +46,32 @@ class VerifyResult:
         }
 
 
+class _FailFastAbort(Exception):
+    """Internal control-flow signal raised on the first fatal error when fail_fast=True."""
+
+
 def _fatal(result: VerifyResult, code: str, detail: str, receipt_id: str | None = None):
     result.errors.append({"code": code, "detail": detail, "receipt_id": receipt_id})
+    if getattr(result, "_fail_fast", False):
+        raise _FailFastAbort()
+
+
+def _populate_summary(result: VerifyResult, receipts: list, well_formed: list) -> None:
+    types = [r.get("type") for r in well_formed]
+    summary = {
+        "receipts": len(receipts),
+        "types": types,
+        "issuers": sorted(
+            {
+                r["issuer"]["id"]
+                for r in well_formed
+                if isinstance(r.get("issuer"), dict) and isinstance(r["issuer"].get("id"), str)
+            }
+        ),
+        "terminated": "task.termination" in types,
+        "settled": "settlement" in types,
+    }
+    result.summary = {**summary, **result.summary}
 
 
 def _try_digest(receipt: dict) -> str | None:
@@ -179,128 +203,180 @@ def verify_bundle(
     bundle: dict,
     require_anchor: bool = False,
     external_revocations: list | None = None,
+    fail_fast: bool = False,
+    eval_time: str | None = None,
 ) -> VerifyResult:
     result = VerifyResult()
+    result._fail_fast = bool(fail_fast)
+    if fail_fast:
+        result.summary["fail_fast"] = True
+
+    eval_dt = None
+    if eval_time is not None:
+        if not records.validate_timestamp(eval_time):
+            result.errors.append(
+                {
+                    "code": "malformed",
+                    "detail": f"eval_time not RFC 3339 UTC: {eval_time!r}",
+                    "receipt_id": None,
+                }
+            )
+            if (
+                fail_fast
+                and isinstance(bundle, dict)
+                and not _depth_exceeded(bundle, MAX_NESTING_DEPTH)
+                and isinstance(bundle.get("receipts"), list)
+                and 0 < len(bundle["receipts"]) <= MAX_RECEIPTS
+            ):
+                _populate_summary(
+                    result,
+                    bundle["receipts"],
+                    [r for r in bundle["receipts"] if isinstance(r, dict)],
+                )
+            return _finish(result)
+        eval_dt = records.parse_timestamp(eval_time)
+        result.summary["evaluation"] = {"eval_time": eval_time}
 
     if not isinstance(bundle, dict):
-        _fatal(result, "malformed", "bundle is not an object")
+        result.errors.append(
+            {"code": "malformed", "detail": "bundle is not an object", "receipt_id": None}
+        )
         return _finish(result)
     too_deep, has_redactions = _scan_depth_and_redactions(bundle, MAX_NESTING_DEPTH)
     if too_deep:
-        _fatal(result, "nesting_too_deep", f"bundle nesting exceeds depth {MAX_NESTING_DEPTH}")
+        result.errors.append(
+            {
+                "code": "nesting_too_deep",
+                "detail": f"bundle nesting exceeds depth {MAX_NESTING_DEPTH}",
+                "receipt_id": None,
+            }
+        )
         return _finish(result)
     result._has_redactions = has_redactions
 
+    receipts = bundle.get("receipts")
     if bundle.get("spec") not in records.SUPPORTED_SPECS:
-        _fatal(result, "version_unsupported", f"spec={bundle.get('spec')!r}")
+        result.errors.append(
+            {
+                "code": "version_unsupported",
+                "detail": f"spec={bundle.get('spec')!r}",
+                "receipt_id": None,
+            }
+        )
+        if fail_fast and isinstance(receipts, list) and 0 < len(receipts) <= MAX_RECEIPTS:
+            _populate_summary(
+                result,
+                receipts,
+                [r for r in receipts if isinstance(r, dict)],
+            )
         return _finish(result)
 
-    receipts = bundle.get("receipts")
     if not isinstance(receipts, list) or not receipts:
-        _fatal(result, "malformed", "bundle has no receipts")
+        result.errors.append(
+            {"code": "malformed", "detail": "bundle has no receipts", "receipt_id": None}
+        )
         return _finish(result)
     if len(receipts) > MAX_RECEIPTS:
-        _fatal(result, "too_many_receipts", f"{len(receipts)} receipts exceeds limit {MAX_RECEIPTS}")
+        result.errors.append(
+            {
+                "code": "too_many_receipts",
+                "detail": f"{len(receipts)} receipts exceeds limit {MAX_RECEIPTS}",
+                "receipt_id": None,
+            }
+        )
         return _finish(result)
 
-    _check_shape(result, bundle, receipts)
-
-    task_id = bundle.get("task_id")
-    expected_prev = None
-    digest_cache: dict[int, str | None] = {}
-
-    for index, receipt in enumerate(receipts):
-        if not isinstance(receipt, dict):
-            continue
-        rid = receipt.get("receipt_id")
-        if receipt.get("spec") not in records.SUPPORTED_SPECS:
-            _fatal(result, "version_unsupported", f"receipt spec={receipt.get('spec')!r}", rid)
-        if receipt.get("task_id") != task_id:
-            _fatal(result, "task_mismatch", "receipt task_id != bundle task_id", rid)
-        record_type = receipt.get("type")
-        if record_type not in records.RECORD_TYPES or (
-            record_type == "state.commitment" and receipt.get("spec") not in ("continuity-receipt/0.5", "continuity-receipt/0.6")
-        ) or (
-            record_type == "authority.grant" and receipt.get("spec") != "continuity-receipt/0.6"
-        ):
-            _fatal(result, "unknown_type", f"type={record_type!r}", rid)
-            continue
-        body = receipt.get("body")
-        if not isinstance(body, dict):
-            continue
-        missing = [
-            name
-            for name in records.required_fields(record_type, receipt.get("spec"))
-            if name not in body
-        ]
-        if missing:
-            _fatal(result, "malformed", f"missing body fields {missing}", rid)
-        if receipt.get("spec") in ("continuity-receipt/0.5", "continuity-receipt/0.6"):
-            _check_05_body(result, record_type, body, rid)
-        if receipt.get("spec") == "continuity-receipt/0.6":
-            _check_06_body(result, record_type, body, rid)
-
-        if not records.validate_timestamp(receipt.get("issued_at")):
-            _fatal(result, "malformed", f"issued_at not RFC 3339 UTC: {receipt.get('issued_at')!r}", rid)
-
-        if receipt.get("seq") != index:
-            _fatal(result, "chain_break", f"seq {receipt.get('seq')} != position {index}", rid)
-        if receipt.get("prev") != expected_prev:
-            _fatal(result, "chain_break", "prev digest mismatch", rid)
-        message, digest = _try_canonical_and_digest(receipt)
-        digest_cache[id(receipt)] = digest
-        if digest is None:
-            _fatal(result, "malformed", "receipt is not canonically encodable (floats are rejected)", rid)
-            expected_prev = None
-        else:
-            expected_prev = digest
-
-        issuer = receipt.get("issuer")
-        sig = receipt.get("sig")
-        if (
-            not isinstance(sig, dict)
-            or sig.get("alg") != "ed25519"
-            or not isinstance(sig.get("value"), str)
-            or not sig.get("value")
-        ):
-            _fatal(result, "bad_signature", "missing or unsupported sig", rid)
-        else:
-            issuer_id = issuer.get("id", "") if isinstance(issuer, dict) else ""
-            if message is None:
-                _fatal(result, "bad_signature", "receipt is not canonically encodable", rid)
-            else:
-                if not isinstance(issuer_id, str) or not keys.verify(issuer_id, message, sig["value"]):
-                    _fatal(result, "bad_signature", "signature does not verify", rid)
-
     well_formed = [r for r in receipts if isinstance(r, dict)]
-    disclosure_map = bundle.get("disclosure_map")
-    if not isinstance(disclosure_map, dict):
-        disclosure_map = None
-    _check_cross_record(result, well_formed)
-    _check_agreements(result, well_formed, digest_cache)
-    _check_authority(result, well_formed, digest_cache)
-    _check_redactions(result, well_formed, disclosure_map or {})
-    _check_attestations(result, well_formed)
-    _check_provenance(result, well_formed)
-    _check_revocations(result, bundle, well_formed, external_revocations)
-    _check_anchors(result, bundle, well_formed, require_anchor, digest_cache)
-    _check_chain_head(result, bundle, well_formed, require_anchor, digest_cache)
+    try:
+        _check_shape(result, bundle, receipts)
 
-    types = [r.get("type") for r in well_formed]
-    summary = {
-        "receipts": len(receipts),
-        "types": types,
-        "issuers": sorted(
-            {
-                r["issuer"]["id"]
-                for r in well_formed
-                if isinstance(r.get("issuer"), dict) and isinstance(r["issuer"].get("id"), str)
-            }
-        ),
-        "terminated": "task.termination" in types,
-        "settled": "settlement" in types,
-    }
-    result.summary = {**summary, **result.summary}
+        task_id = bundle.get("task_id")
+        expected_prev = None
+        digest_cache: dict[int, str | None] = {}
+
+        for index, receipt in enumerate(receipts):
+            if not isinstance(receipt, dict):
+                continue
+            rid = receipt.get("receipt_id")
+            if receipt.get("spec") not in records.SUPPORTED_SPECS:
+                _fatal(result, "version_unsupported", f"receipt spec={receipt.get('spec')!r}", rid)
+            if receipt.get("task_id") != task_id:
+                _fatal(result, "task_mismatch", "receipt task_id != bundle task_id", rid)
+            record_type = receipt.get("type")
+            if record_type not in records.RECORD_TYPES or (
+                record_type == "state.commitment" and receipt.get("spec") not in ("continuity-receipt/0.5", "continuity-receipt/0.6")
+            ) or (
+                record_type == "authority.grant" and receipt.get("spec") != "continuity-receipt/0.6"
+            ):
+                _fatal(result, "unknown_type", f"type={record_type!r}", rid)
+                continue
+            body = receipt.get("body")
+            if not isinstance(body, dict):
+                continue
+            missing = [
+                name
+                for name in records.required_fields(record_type, receipt.get("spec"))
+                if name not in body
+            ]
+            if missing:
+                _fatal(result, "malformed", f"missing body fields {missing}", rid)
+            if receipt.get("spec") in ("continuity-receipt/0.5", "continuity-receipt/0.6"):
+                _check_05_body(result, record_type, body, rid)
+            if receipt.get("spec") == "continuity-receipt/0.6":
+                _check_06_body(result, record_type, body, rid)
+
+            issued_at_raw = receipt.get("issued_at")
+            if not records.validate_timestamp(issued_at_raw):
+                _fatal(result, "malformed", f"issued_at not RFC 3339 UTC: {issued_at_raw!r}", rid)
+            elif eval_dt is not None and records.parse_timestamp(issued_at_raw) > eval_dt:
+                rid_text = rid if isinstance(rid, str) else ""
+                result.insufficient_reasons.append(f"after_eval_time:{rid_text}")
+
+            if receipt.get("seq") != index:
+                _fatal(result, "chain_break", f"seq {receipt.get('seq')} != position {index}", rid)
+            if receipt.get("prev") != expected_prev:
+                _fatal(result, "chain_break", "prev digest mismatch", rid)
+            message, digest = _try_canonical_and_digest(receipt)
+            digest_cache[id(receipt)] = digest
+            if digest is None:
+                _fatal(result, "malformed", "receipt is not canonically encodable (floats are rejected)", rid)
+                expected_prev = None
+            else:
+                expected_prev = digest
+
+            issuer = receipt.get("issuer")
+            sig = receipt.get("sig")
+            if (
+                not isinstance(sig, dict)
+                or sig.get("alg") != "ed25519"
+                or not isinstance(sig.get("value"), str)
+                or not sig.get("value")
+            ):
+                _fatal(result, "bad_signature", "missing or unsupported sig", rid)
+            else:
+                issuer_id = issuer.get("id", "") if isinstance(issuer, dict) else ""
+                if message is None:
+                    _fatal(result, "bad_signature", "receipt is not canonically encodable", rid)
+                else:
+                    if not isinstance(issuer_id, str) or not keys.verify(issuer_id, message, sig["value"]):
+                        _fatal(result, "bad_signature", "signature does not verify", rid)
+
+        disclosure_map = bundle.get("disclosure_map")
+        if not isinstance(disclosure_map, dict):
+            disclosure_map = None
+        _check_cross_record(result, well_formed)
+        _check_agreements(result, well_formed, digest_cache)
+        _check_authority(result, well_formed, digest_cache)
+        _check_redactions(result, well_formed, disclosure_map or {})
+        _check_attestations(result, well_formed)
+        _check_provenance(result, well_formed)
+        _check_revocations(result, bundle, well_formed, external_revocations, eval_dt=eval_dt)
+        _check_anchors(result, bundle, well_formed, require_anchor, digest_cache)
+        _check_chain_head(result, bundle, well_formed, require_anchor, digest_cache)
+    except _FailFastAbort:
+        pass
+
+    _populate_summary(result, receipts, well_formed)
     return _finish(result)
 
 
@@ -894,6 +970,7 @@ def _check_revocations(
     bundle: dict,
     receipts: list,
     external_revocations: list | None = None,
+    eval_dt=None,
 ) -> None:
     """0.2: revocation statements (self-signed by the revoked key).
 
@@ -902,7 +979,9 @@ def _check_revocations(
     deduplicated. A receipt is UNTRUSTED (`key_revoked`) when its issuer key
     was revoked at or before the receipt's issued_at. Receipts issued before
     revocation remain valid; invalid statements are themselves an error
-    (fail-closed).
+    (fail-closed). When `eval_dt` is supplied, all statement signatures are
+    still verified fail-closed, and only statements with `revoked_at <= eval_dt`
+    are applied to receipts.
     """
     bundle_revocations = bundle.get("revocations")
     if not bundle_revocations and external_revocations is None:
@@ -922,6 +1001,13 @@ def _check_revocations(
     for code, detail in statement_errors:
         _fatal(result, code, detail)
     checked = len(revoked)
+    if eval_dt is not None:
+        applied_revoked = [(key_id, dt) for key_id, dt in revoked if dt <= eval_dt]
+        eval_summary = result.summary.setdefault("evaluation", {})
+        eval_summary["revocations_applied"] = len(applied_revoked)
+        eval_summary["revocations_total"] = len(revocations)
+    else:
+        applied_revoked = revoked
 
     for receipt in receipts:
         issuer = receipt.get("issuer")
@@ -930,7 +1016,7 @@ def _check_revocations(
         if not isinstance(key_id, str) or not records.validate_timestamp(issued):
             continue
         issued_at = records.parse_timestamp(issued)
-        for revoked_key, revoked_at in revoked:
+        for revoked_key, revoked_at in applied_revoked:
             if revoked_key == key_id and issued_at >= revoked_at:
                 _fatal(
                     result,
@@ -1078,6 +1164,17 @@ def main(argv=None) -> int:
     parser.add_argument("bundle", help="path to a bundle JSON file")
     parser.add_argument("--require-anchor", action="store_true")
     parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop on the first fatal verification error",
+    )
+    parser.add_argument(
+        "--eval-time",
+        default=None,
+        metavar="RFC3339-UTC",
+        help="evaluate bundle and revocation snapshot at this RFC 3339 UTC timestamp",
+    )
+    parser.add_argument(
         "--revocations",
         action="append",
         default=None,
@@ -1161,6 +1258,8 @@ def main(argv=None) -> int:
         bundle,
         require_anchor=args.require_anchor,
         external_revocations=external,
+        fail_fast=args.fail_fast,
+        eval_time=args.eval_time,
     )
     print(json.dumps(result.as_dict(), indent=2))
     return 0 if result.verdict == "TRUSTED" else 1
