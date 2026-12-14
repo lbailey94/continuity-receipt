@@ -170,6 +170,17 @@ def main(argv=None) -> int:
     verify_cmd.add_argument("--map", default=None, help="attach this disclosure map before verifying")
     verify_cmd.add_argument("--require-anchor", action="store_true")
     verify_cmd.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop on the first fatal verification error",
+    )
+    verify_cmd.add_argument(
+        "--eval-time",
+        default=None,
+        metavar="RFC3339-UTC",
+        help="evaluate bundle and revocation snapshot at this RFC 3339 UTC timestamp",
+    )
+    verify_cmd.add_argument(
         "--revocations",
         action="append",
         default=None,
@@ -224,6 +235,8 @@ def main(argv=None) -> int:
             bundle,
             require_anchor=args.require_anchor,
             external_revocations=external,
+            fail_fast=args.fail_fast,
+            eval_time=args.eval_time,
         )
         _dump(result.as_dict(), None)
         return 0 if result.verdict == "TRUSTED" else 1

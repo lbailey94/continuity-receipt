@@ -4,9 +4,7 @@
 //! codes: `verify` exits `0` iff the verdict is `TRUSTED`; `check` exits `0`
 //! iff the commitment matches).
 //!
-//! Documented differences: `verify` does not accept `--revocations` until the
-//! Rust revocation-list loader lands (external lists remain Python-only), and
-//! `redact` additionally accepts repeatable `--salt <path>=<hex>` for
+//! Note: `redact` additionally accepts repeatable `--salt <path>=<hex>` for
 //! reproducible commitments (the Python CLI always randomizes salts).
 
 use std::collections::HashMap;
@@ -14,9 +12,11 @@ use std::process::ExitCode;
 
 use continuity_receipt::canon::commit_field;
 use continuity_receipt::disclose::{attach, redact, reveal};
-use continuity_receipt::verify::verify_bundle;
+use continuity_receipt::revocations::load_and_merge;
+use continuity_receipt::strict_json;
+use continuity_receipt::verify::{verify_bundle_with_options, VerifyOptions};
 use ed25519_dalek::SigningKey;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const USAGE: &str = "\
 usage: continuity-receipt-disclose <command> [options]
@@ -24,7 +24,8 @@ usage: continuity-receipt-disclose <command> [options]
 commands:
   redact --bundle <path> --path <path> [--path ...] --out <path> --map <path> --gate-key <path>
          [--salt <path>=<hex> ...]
-  verify --bundle <path> [--map <path>] [--require-anchor]
+  verify --bundle <path> [--map <path>] [--require-anchor] [--fail-fast]
+         [--eval-time <RFC3339-UTC>] [--revocations <path> ...]
   reveal --bundle <path> --map <path> --path <path> [--path ...] --out <path>
   check  --salt <hex> --value <json> --commit <sha256:...>";
 
@@ -42,6 +43,7 @@ struct Options {
     flags: HashMap<String, String>,
     paths: Vec<String>,
     salts: Vec<String>,
+    revocations: Vec<String>,
 }
 
 impl Options {
@@ -65,9 +67,20 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let mut flags = HashMap::new();
     let mut paths = Vec::new();
     let mut salts = Vec::new();
+    let mut revocations = Vec::new();
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
+        if let Some(value) = argument.strip_prefix("--revocations=") {
+            revocations.push(value.to_string());
+            index += 1;
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--eval-time=") {
+            flags.insert("--eval-time".to_string(), value.to_string());
+            index += 1;
+            continue;
+        }
         match argument.as_str() {
             "--path" => {
                 index += 1;
@@ -83,7 +96,14 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .ok_or_else(|| "--salt needs a value".to_string())?;
                 salts.push(value.clone());
             }
-            "--require-anchor" => {
+            "--revocations" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--revocations needs a value".to_string())?;
+                revocations.push(value.clone());
+            }
+            "--require-anchor" | "--fail-fast" => {
                 flags.insert(argument.clone(), String::new());
             }
             flag if flag.starts_with("--") => {
@@ -101,6 +121,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         flags,
         paths,
         salts,
+        revocations,
     })
 }
 
@@ -120,7 +141,7 @@ fn salt_map(entries: &[String]) -> Result<serde_json::Map<String, Value>, String
 
 fn read_json(path: &str) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
-    serde_json::from_str(&text).map_err(|error| format!("{path} is not valid JSON: {error}"))
+    strict_json::from_str(&text).map_err(|error| format!("{path} is not valid JSON: {error}"))
 }
 
 fn write_json(payload: &Value, path: &str) -> Result<(), String> {
@@ -205,6 +226,24 @@ fn run_verify(options: &Options) -> ExitCode {
         Ok(path) => path,
         Err(error) => return usage_error(&error),
     };
+    let external = if options.revocations.is_empty() {
+        None
+    } else {
+        match load_and_merge(&options.revocations) {
+            Ok(statements) => Some(statements),
+            Err(error) => {
+                let payload = json!({
+                    "verdict": "INSUFFICIENT_EVIDENCE",
+                    "errors": [{"code": error.code, "detail": error.detail}],
+                });
+                match serde_json::to_string_pretty(&payload) {
+                    Ok(text) => println!("{text}"),
+                    Err(ser_err) => return fail(&format!("cannot serialize result: {ser_err}")),
+                }
+                return ExitCode::from(1);
+            }
+        }
+    };
     let mut bundle = match read_json(bundle_path) {
         Ok(bundle) => bundle,
         Err(error) => return fail(&error),
@@ -219,7 +258,15 @@ fn run_verify(options: &Options) -> ExitCode {
             Err(error) => return fail(&error.to_string()),
         };
     }
-    let result = verify_bundle(&bundle, options.has("--require-anchor"));
+    let result = verify_bundle_with_options(
+        &bundle,
+        &VerifyOptions {
+            require_anchor: options.has("--require-anchor"),
+            fail_fast: options.has("--fail-fast"),
+            eval_time: options.optional("--eval-time"),
+            external_revocations: external.as_deref(),
+        },
+    );
     match serde_json::to_string_pretty(&result.as_dict()) {
         Ok(text) => println!("{text}"),
         Err(error) => return fail(&format!("cannot serialize result: {error}")),

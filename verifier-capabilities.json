@@ -17,18 +17,44 @@
     "UNTRUSTED"
   ],
   "checks": [
-    "envelope_schema",
-    "chain",
-    "signatures",
-    "counterparty_attestations",
+    "envelope_preflight_and_limits",
+    "whole_shape",
+    "per_receipt_envelope_chain_and_signatures",
     "cross_record",
     "agreement_binding",
     "authority_binding",
+    "redactions_erasure",
+    "counterparty_attestations",
+    "provenance_form",
     "revocations",
     "anchors",
-    "chain_head",
-    "redactions_erasure"
+    "chain_head"
   ],
+  "audit_modes": {
+    "exhaustive": {
+      "default": true,
+      "fail_fast_flag": false,
+      "summary_field_omitted": "fail_fast",
+      "errors_ordering": "deterministic_12_stage",
+      "manifest_field": "expected_codes"
+    },
+    "fail_fast": {
+      "cli_flag": "--fail-fast",
+      "summary_field": {
+        "fail_fast": true
+      },
+      "stops_on_first_fatal": true,
+      "manifest_field": "primary_code"
+    },
+    "eval_time": {
+      "cli_flag": "--eval-time",
+      "format": "RFC3339-UTC",
+      "invalid_error_code": "malformed",
+      "summary_field": "evaluation",
+      "revocation_filter": "revoked_at <= eval_time (all statement signatures verified fail-closed)",
+      "after_eval_time_reason": "after_eval_time:<receipt_id>"
+    }
+  },
   "error_codes": [
     "malformed",
     "unknown_type",
@@ -74,7 +100,8 @@
     "erased_content:<path>",
     "missing_offer:<receipt_id>",
     "missing_agreement:<receipt_id>",
-    "missing_authority:<receipt_id>"
+    "missing_authority:<receipt_id>",
+    "after_eval_time:<receipt_id>"
   ],
   "revocation_lists": {
     "supported": true,

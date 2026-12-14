@@ -33,6 +33,8 @@ generates the malformed-input corpus in both implementations.
 | Ed25519 over canonical view minus `sig`; `did:key` resolution | 0.1–0.5 | `verify_bundle` (sig block) | `verify_bundle` | 01 | 03 | |
 | Input boundaries: ≤10,000 receipts; nesting ≤64; ≤8 MiB (CLI) | 0.1–0.5 | `verify_bundle`, `main` | `verify_bundle`, CLI | 01 | probe `boundary.*`; unit `test_oversized_file_is_structured` | limits are refusal guards, not verdicts about the task |
 | Mixed-version bundles: bundle `spec` names the envelope; each receipt verified under its own spec; members a version does not define are ignored | 0.1–0.5 | `verify_bundle` (per-receipt gates) | `verify_bundle` | 18 | — | deliberate: published 0.1–0.4 bundles keep their old judgement |
+| Deterministic 12-stage `errors[]` ordering (`expected_codes` ordered multiset) vs `--fail-fast` (`primary_code` / `expected_code`) | 0.1–0.6 | `verify_bundle(..., fail_fast=...)` | `verify_bundle_with_options` | 01 | 7 multi-code vectors (`03`, `14a` x4, `17b`, `22f`, `24c` x2, `24e` x2, `24g`) | exhaustive mode omits `summary.fail_fast`; `fail_fast=true` sets `summary.fail_fast=true` and stops on `errors[0]` |
+| Snapshot replay (`--eval-time <RFC3339-UTC>`): validate timestamp, filter `revoked_at <= eval_time` (all signatures checked fail-closed), `issued_at > eval_time` → `after_eval_time:<rid>` | 0.1–0.6 | `verify_bundle(..., eval_time=...)` | `verify_bundle_with_options` | `test_wd3_audit_and_phi.py` | `wd3_parity.rs` | records `summary.evaluation` (`eval_time`, plus `revocations_applied` / `revocations_total` when revocations checked) |
 
 ## B. Cross-record and evidence rules
 

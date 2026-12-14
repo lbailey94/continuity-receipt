@@ -32,7 +32,17 @@ class TestVectors(unittest.TestCase):
                 entry["expected_verdict"],
                 f"{name}: {result.verdict} != {entry['expected_verdict']} — {result.errors}",
             )
+            self.assertEqual(
+                result.codes(),
+                entry["expected_codes"],
+                f"{name}: expected codes {entry['expected_codes']}, got {result.codes()}",
+            )
             if entry.get("expected_code"):
+                self.assertEqual(
+                    entry.get("primary_code"),
+                    entry["expected_code"],
+                    f"{name}: primary_code != expected_code",
+                )
                 self.assertIn(
                     entry["expected_code"],
                     result.codes(),
