@@ -1,0 +1,67 @@
+name: Publish crates.io (Trusted Publishing OIDC)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run cargo publish --dry-run instead of publishing"
+        type: boolean
+        default: true
+
+concurrency:
+  group: continuity-receipt-publish-crates
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: continuity-receipt (crates.io)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Check if version already exists on crates.io
+        id: check
+        run: |
+          VER=$(python3 -c "import tomllib; print(tomllib.load(open('rust/Cargo.toml','rb'))['package']['version'])")
+          STATUS=$(curl -s -A "continuity-receipt-release-ci" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/continuity-receipt/${VER}")
+          if [ "$STATUS" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping: continuity-receipt ${VER} is already published on crates.io."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test Rust crate
+        if: steps.check.outputs.exists != 'true'
+        run: cargo test --manifest-path rust/Cargo.toml --locked
+
+      - name: Dry-run package check
+        if: >-
+          steps.check.outputs.exists != 'true' &&
+          (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        run: cargo publish --manifest-path rust/Cargo.toml --locked --dry-run
+
+      - name: Authenticate with crates.io via OIDC
+        id: crates-auth
+        if: >-
+          steps.check.outputs.exists != 'true' &&
+          !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish to crates.io
+        if: >-
+          steps.check.outputs.exists != 'true' &&
+          !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: cargo publish --manifest-path rust/Cargo.toml --locked
