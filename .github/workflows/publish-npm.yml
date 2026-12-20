@@ -1,0 +1,74 @@
+name: Publish npm (Trusted Publishing OIDC)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run npm publish --dry-run instead of publishing"
+        type: boolean
+        default: true
+
+concurrency:
+  group: continuity-receipt-publish-npm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: continuity-receipt (npm)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Omit registry-url so setup-node does not write a blank NODE_AUTH_TOKEN
+      # into .npmrc and interfere with OIDC Trusted Publishing.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Check if version already exists on npm
+        id: check
+        working-directory: js
+        run: |
+          PKG=$(node -p "require('./package.json').name")
+          VER=$(node -p "require('./package.json').version")
+          if npm view "${PKG}@${VER}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping: ${PKG}@${VER} is already published on npm."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install, test, and verify parity
+        if: steps.check.outputs.exists != 'true'
+        working-directory: js
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          node tools/parity.mjs --strict
+
+      - name: Publish to npm (OIDC + automatic provenance)
+        if: steps.check.outputs.exists != 'true'
+        working-directory: js
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --dry-run --access public
+          else
+            npm publish --access public
+          fi
