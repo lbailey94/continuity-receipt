@@ -9,6 +9,51 @@
 const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const MULTICODEC_ED25519 = Uint8Array.of(0xed, 0x01);
 
+/**
+ * Supported signature algorithm IDs mapped to RFC 9964 COSE `alg` integers.
+ * `ed25519` uses -8 (EdDSA) as primary ID and accepts -19 in `COSE_ALG_TO_NAME`.
+ */
+export const SUPPORTED_SIG_ALGS: Readonly<Record<string, number>> = Object.freeze({
+  ed25519: -8,
+  "ml-dsa-44": -48,
+  "ml-dsa-65": -49,
+  "ml-dsa-87": -50,
+});
+
+export const COSE_ALG_TO_NAME: Readonly<Record<number, string>> = Object.freeze({
+  [-8]: "ed25519",
+  [-19]: "ed25519",
+  [-48]: "ml-dsa-44",
+  [-49]: "ml-dsa-65",
+  [-50]: "ml-dsa-87",
+});
+
+export const ENABLED_SIG_ALGS: ReadonlySet<string> = new Set(["ed25519"]);
+
+/** Raised when a signature algorithm is registered (e.g. ML-DSA) but not enabled in this build. */
+export class AlgorithmNotEnabledError extends Error {
+  readonly alg: string;
+  readonly coseId: number;
+  constructor(alg: string, coseId: number) {
+    super(
+      `signature algorithm ${JSON.stringify(alg)} (COSE alg ${coseId}) is registered but not enabled in this build`,
+    );
+    this.name = "AlgorithmNotEnabledError";
+    this.alg = alg;
+    this.coseId = coseId;
+  }
+}
+
+/** Raised when a signature algorithm identifier is unknown or malformed. */
+export class UnknownAlgorithmError extends Error {
+  readonly alg: string;
+  constructor(alg: string) {
+    super(`unknown signature algorithm: ${JSON.stringify(alg)}`);
+    this.name = "UnknownAlgorithmError";
+    this.alg = alg;
+  }
+}
+
 // SubjectPublicKeyInfo DER prefix for a raw Ed25519 public key.
 const ED25519_SPKI_PREFIX = Uint8Array.of(
   0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -156,4 +201,25 @@ async function verifyEd25519Node(
   } catch {
     return false;
   }
+}
+
+/**
+ * Dispatch signature verification by algorithm identifier.
+ *
+ * Distinguishes registered-but-unenabled PQ algorithms (`AlgorithmNotEnabledError`)
+ * from unknown/malformed identifiers (`UnknownAlgorithmError`).
+ */
+export async function verifyWithAlg(
+  alg: string,
+  did: string,
+  message: Uint8Array,
+  signatureB64u: string,
+): Promise<boolean> {
+  if (typeof alg !== "string" || !Object.prototype.hasOwnProperty.call(SUPPORTED_SIG_ALGS, alg)) {
+    throw new UnknownAlgorithmError(String(alg));
+  }
+  if (!ENABLED_SIG_ALGS.has(alg)) {
+    throw new AlgorithmNotEnabledError(alg, SUPPORTED_SIG_ALGS[alg]);
+  }
+  return verifyEd25519(did, message, signatureB64u);
 }

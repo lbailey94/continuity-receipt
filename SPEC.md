@@ -561,3 +561,30 @@ vectors 17–17j; schema 0.4; Python + Rust parity (differential 36/36).
 
 **Still open:** required-field minimalism vs insurance needs (review with one
 underwriter, after ~3 months of real receipts).
+
+### 11.1 Standards Alignment & Cryptographic Agility (`continuity-receipt/0.7` draft)
+
+CPR targets deterministic systems security engineering — cryptographic provenance,
+explicit kernel confinement metadata, and standardized append-only transparency
+logs. The `0.7` schema candidate (`schema/continuity-receipt-0.7.schema.json`,
+leaving `0.2`–`0.6` immutable) establishes algorithm-ID and digest agility for:
+
+- **IETF SCITT Architecture (RFC 9943, June 2026):** future `COSE_Sign1`
+  signed-statement sidecar wrapping (`application/scitt-statement+cose`) and
+  registration policy binding.
+- **IETF COSE Receipts (RFC 9942):** optional `"scitt"` anchor type for
+  referencing `application/scitt-receipt+cose` Transparency Service inclusion
+  proofs (`vdp`).
+- **ML-DSA in JOSE/COSE (RFC 9964 / FIPS 204):** signature algorithm registry
+  `["ed25519", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]` mapped to COSE `alg`
+  integers `-8`/`-19` (`ed25519`), `-48` (`ml-dsa-44`), `-49` (`ml-dsa-65`),
+  and `-50` (`ml-dsa-87`), plus optional `sigs[]` for classical+PQ dual-signing
+  during key rotation.
+- **Hash agility (CNSA 2.0):** `sha256:`, `sha384:`, and `sha512:` (and
+  corresponding `merkle-sha256:`, `merkle-sha384:`, `merkle-sha512:`) digest
+  forms.
+
+Core offline verifiers remain zero-dependency / Ed25519+SHA-256 enabled by
+default; registered PQ algorithms return explicit not-enabled dispatch errors
+distinct from unknown/malformed algorithm identifiers until a PQ backend is
+compiled or enabled.

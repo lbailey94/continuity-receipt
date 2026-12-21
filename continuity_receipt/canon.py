@@ -76,8 +76,30 @@ def _reject_floats(obj) -> None:
                 stack.append((value, nxt))
 
 
+SUPPORTED_HASH_ALGS: tuple[str, ...] = ("sha256", "sha384", "sha512")
+
+
 def sha256_prefixed(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def sha384_prefixed(data: bytes) -> str:
+    return "sha384:" + hashlib.sha384(data).hexdigest()
+
+
+def sha512_prefixed(data: bytes) -> str:
+    return "sha512:" + hashlib.sha512(data).hexdigest()
+
+
+def hash_prefixed(alg: str, data: bytes) -> str:
+    """Return `<alg>:<lowercase hex>` digest for a supported hash algorithm."""
+    if alg == "sha256":
+        return sha256_prefixed(data)
+    if alg == "sha384":
+        return sha384_prefixed(data)
+    if alg == "sha512":
+        return sha512_prefixed(data)
+    raise ValueError(f"unsupported hash algorithm: {alg!r}")
 
 
 def commit_field(salt_hex: str, value) -> str:

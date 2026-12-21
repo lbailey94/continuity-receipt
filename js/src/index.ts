@@ -8,7 +8,18 @@ export {
   isPlainObject,
   CanonicalizationError,
 } from "./canon.js";
-export { fromHex, toHex, sha256, sha256Prefixed } from "./hash.js";
+export {
+  fromHex,
+  toHex,
+  sha256,
+  sha384,
+  sha512,
+  sha256Prefixed,
+  sha384Prefixed,
+  sha512Prefixed,
+  hashPrefixed,
+  SUPPORTED_HASH_ALGS,
+} from "./hash.js";
 export {
   b58decode,
   b58encode,
@@ -16,6 +27,12 @@ export {
   didKeyToPublicKey,
   publicKeyToDidKey,
   verifyEd25519,
+  verifyWithAlg,
+  SUPPORTED_SIG_ALGS,
+  COSE_ALG_TO_NAME,
+  ENABLED_SIG_ALGS,
+  AlgorithmNotEnabledError,
+  UnknownAlgorithmError,
 } from "./keys.js";
 export {
   SPEC_ID,

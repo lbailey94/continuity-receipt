@@ -8,9 +8,12 @@
 use std::fmt;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Supported prefixed digest algorithm identifiers.
+pub const SUPPORTED_HASH_ALGS: &[&str] = &["sha256", "sha384", "sha512"];
 
 /// Canonicalization failure (float encountered, invalid commitment salt, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,16 +104,40 @@ fn write_string(text: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-/// `sha256:<lowercase hex>` hash form (`sha256_prefixed` in Python).
-pub fn sha256_prefixed(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(7 + 64);
-    out.push_str("sha256:");
+fn write_prefixed_hex(prefix: &str, digest: &[u8]) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + digest.len() * 2);
+    out.push_str(prefix);
+    out.push(':');
     for byte in digest {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// `sha256:<lowercase hex>` hash form (`sha256_prefixed` in Python).
+pub fn sha256_prefixed(data: &[u8]) -> String {
+    write_prefixed_hex("sha256", &Sha256::digest(data))
+}
+
+/// `sha384:<lowercase hex>` hash form (`sha384_prefixed` in Python).
+pub fn sha384_prefixed(data: &[u8]) -> String {
+    write_prefixed_hex("sha384", &Sha384::digest(data))
+}
+
+/// `sha512:<lowercase hex>` hash form (`sha512_prefixed` in Python).
+pub fn sha512_prefixed(data: &[u8]) -> String {
+    write_prefixed_hex("sha512", &Sha512::digest(data))
+}
+
+/// Return `<alg>:<lowercase hex>` digest for a supported hash algorithm.
+pub fn hash_prefixed(alg: &str, data: &[u8]) -> Result<String, CanonError> {
+    match alg {
+        "sha256" => Ok(sha256_prefixed(data)),
+        "sha384" => Ok(sha384_prefixed(data)),
+        "sha512" => Ok(sha512_prefixed(data)),
+        _ => Err(CanonError(format!("unsupported hash algorithm: {alg:?}"))),
+    }
 }
 
 /// v0 reference commitment: `sha256(salt_bytes || 0x7c || JCS(value))`.

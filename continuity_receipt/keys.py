@@ -23,6 +23,31 @@ _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _B58_MAP = {ch: idx for idx, ch in enumerate(_B58_ALPHABET)}
 _MULTICODEC_ED25519 = b"\xed\x01"
 
+# Signature algorithm registry mapped to IETF COSE `alg` integers (RFC 9964 / FIPS 204).
+# `ed25519` carries legacy EdDSA (-8) as primary ID and accepts fully-specified (-19) on reverse lookup.
+SUPPORTED_SIG_ALGS: dict[str, int] = {
+    "ed25519": -8,
+    "ml-dsa-44": -48,
+    "ml-dsa-65": -49,
+    "ml-dsa-87": -50,
+}
+COSE_ALG_TO_NAME: dict[int, str] = {
+    -8: "ed25519",
+    -19: "ed25519",
+    -48: "ml-dsa-44",
+    -49: "ml-dsa-65",
+    -50: "ml-dsa-87",
+}
+ENABLED_SIG_ALGS: frozenset[str] = frozenset({"ed25519"})
+
+
+class AlgorithmNotEnabledError(ValueError):
+    """Raised when a signature algorithm is registered (e.g. ML-DSA) but not enabled in this build."""
+
+
+class UnknownAlgorithmError(ValueError):
+    """Raised when a signature algorithm identifier is unknown or malformed."""
+
 
 def b58encode(data: bytes) -> str:
     number = int.from_bytes(data, "big")
@@ -139,6 +164,23 @@ def verify(pubkey_did: str, message: bytes, signature_b64u: str) -> bool:
         return True
     except (InvalidSignature, _NaclCryptoError, ValueError, TypeError):
         return False
+
+
+def verify_with_alg(alg: str, pubkey_did: str, message: bytes, signature_b64u: str) -> bool:
+    """Dispatch signature verification by algorithm identifier.
+
+    Distinguishes registered-but-unenabled PQ algorithms (raises
+    ``AlgorithmNotEnabledError``) from unknown/malformed identifiers (raises
+    ``UnknownAlgorithmError``). Never swallows dispatch errors.
+    """
+    if not isinstance(alg, str) or alg not in SUPPORTED_SIG_ALGS:
+        raise UnknownAlgorithmError(f"unknown signature algorithm: {alg!r}")
+    if alg not in ENABLED_SIG_ALGS:
+        cose_id = SUPPORTED_SIG_ALGS[alg]
+        raise AlgorithmNotEnabledError(
+            f"signature algorithm {alg!r} (COSE alg {cose_id}) is registered but not enabled in this build"
+        )
+    return verify(pubkey_did, message, signature_b64u)
 
 
 def deterministic_seed(label: str) -> bytes:
