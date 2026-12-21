@@ -1,0 +1,90 @@
+{
+  "status": "success",
+  "request_id": "0xc82b84b7b2c8acd25fc4ba21cf7dd05ca38af428c9c8eb697099cbb0f3d807fb",
+  "outcome": 1,
+  "outcome_label": "ACCEPT",
+  "cr_verdict": "TRUSTED",
+  "evaluation_scope": {
+    "core_verdict": "TRUSTED",
+    "task_binding": "matched",
+    "issuer_policy": "not_evaluated",
+    "anchors": "not_required; no_independent_status_reported",
+    "individual_checks": "not_reported_by_adapter",
+    "attestation": "ed25519_signature_over_canonical_json_message",
+    "evm_relay": "not_performed"
+  },
+  "receipt_hash": "0x639a760391b7ee4b7947bff827a27ca19757af34d582c5a259b689296765b697",
+  "validator_address": "did:key:z6MkmKSaKjTr2DPJEHG6aZVGmX6JkWsWiYtuD9c73ReRGdfW",
+  "timestamp": 1797784922,
+  "checks": {
+    "task_bound": true,
+    "chain_integrity": null,
+    "signatures_valid": null,
+    "termination_present": true,
+    "policy_compliant": null,
+    "issuer_policy_evaluated": false,
+    "resource_caps_respected": null,
+    "anchors_verified": null,
+    "anchors_required": false
+  },
+  "attestation": {
+    "domain": {
+      "name": "WhiteMagic ERC8004 Validator",
+      "version": "1",
+      "chainId": 8453,
+      "verifyingContract": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
+    },
+    "primaryType": "ValidationResponse",
+    "types": {
+      "EIP712Domain": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "name": "verifyingContract",
+          "type": "address"
+        }
+      ],
+      "ValidationResponse": [
+        {
+          "name": "requestId",
+          "type": "bytes32"
+        },
+        {
+          "name": "outcome",
+          "type": "uint8"
+        },
+        {
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "timestamp",
+          "type": "uint64"
+        }
+      ]
+    },
+    "message": {
+      "requestId": "0xc82b84b7b2c8acd25fc4ba21cf7dd05ca38af428c9c8eb697099cbb0f3d807fb",
+      "outcome": 1,
+      "receiptHash": "0x639a760391b7ee4b7947bff827a27ca19757af34d582c5a259b689296765b697",
+      "timestamp": 1797784922
+    },
+    "signature": "PY-y7Y-9fNIugOq4RvwICjHMS4SSBP9X03hhf7JC-yXyCwT0_I9NkCrE4kWVQksIk3huuHOiEVLpI1Dztb_FAQ",
+    "signer": "did:key:z6MkmKSaKjTr2DPJEHG6aZVGmX6JkWsWiYtuD9c73ReRGdfW"
+  },
+  "onchain": {
+    "relayed": false,
+    "tx_hash": null
+  },
+  "service": "continuity-receipt-verify"
+}
