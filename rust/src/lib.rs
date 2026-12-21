@@ -12,6 +12,7 @@ pub mod canon;
 pub mod didkey;
 pub mod disclose;
 pub mod revocations;
+pub mod scitt;
 pub mod strict_json;
 pub mod verification;
 pub mod verify;
