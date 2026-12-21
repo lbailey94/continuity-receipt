@@ -143,7 +143,7 @@ pub fn did_from_signing_key(key: &SigningKey) -> String {
 
 fn random_salt_hex() -> Result<String, DiscloseError> {
     let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|error| DiscloseError(format!("os randomness unavailable: {error}")))?;
     let mut out = String::with_capacity(32);
     for byte in bytes {
