@@ -34,11 +34,38 @@ export function getSubtle(): SubtleCrypto {
   return subtle;
 }
 
+export const SUPPORTED_HASH_ALGS = ["sha256", "sha384", "sha512"] as const;
+
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
   const digest = await getSubtle().digest("SHA-256", data as BufferSource);
   return new Uint8Array(digest);
 }
 
+export async function sha384(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await getSubtle().digest("SHA-384", data as BufferSource);
+  return new Uint8Array(digest);
+}
+
+export async function sha512(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await getSubtle().digest("SHA-512", data as BufferSource);
+  return new Uint8Array(digest);
+}
+
 export async function sha256Prefixed(data: Uint8Array): Promise<string> {
   return "sha256:" + toHex(await sha256(data));
+}
+
+export async function sha384Prefixed(data: Uint8Array): Promise<string> {
+  return "sha384:" + toHex(await sha384(data));
+}
+
+export async function sha512Prefixed(data: Uint8Array): Promise<string> {
+  return "sha512:" + toHex(await sha512(data));
+}
+
+export async function hashPrefixed(alg: string, data: Uint8Array): Promise<string> {
+  if (alg === "sha256") return sha256Prefixed(data);
+  if (alg === "sha384") return sha384Prefixed(data);
+  if (alg === "sha512") return sha512Prefixed(data);
+  throw new Error(`unsupported hash algorithm: ${JSON.stringify(alg)}`);
 }

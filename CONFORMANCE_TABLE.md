@@ -130,3 +130,15 @@ The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 |---|---|---|---|---|---|
 | `file-snapshot-v1` manifest uses sorted NFC paths, exact byte sizes, and SHA-256 digests | `memory_snapshot.build_manifest` | — | `vectors/receiver-file-snapshot-v1.json` | duplicate normalized path, parent traversal in the same fixture | Python local receiver helper only; not CPR wire conformance |
 | Publication stays within bounded descriptor use and recovers only uncommitted staging/orphan generations | `receiver_store.ReceiverStore.publish` | — | `tests/test_receiver_store.py` | injected failures before commit; retained committed generations | POSIX descriptor-relative I/O and Linux `renameat2`; prior committed generations are retained |
+
+## I. Spec 0.7 development candidate — SCITT RFC 9943 & PQ algorithm-ID agility
+
+Standards baseline: **IETF SCITT Architecture (RFC 9943, June 2026)**, **COSE
+Receipts (RFC 9942)**, and **ML-DSA in JOSE/COSE (RFC 9964 / FIPS 204)**.
+Schemas `0.2`–`0.6` and frozen vectors remain immutable.
+
+| Rule | Python | Rust | TypeScript | Notes |
+|---|---|---|---|---|
+| `schema/continuity-receipt-0.7.schema.json`: `sig.alg` enum (`ed25519`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`), optional `sigs[]`, `sha256:`/`sha384:`/`sha512:` & `merkle-sha*:` patterns, `"scitt"` anchor type | `tests/test_pq_agility.py` | — | — | Draft 2020-12 schema; zero changes to `0.2`–`0.6` |
+| Signature algorithm registry & COSE `alg` mapping (`ed25519`→`-8`/`-19`, `ml-dsa-44`→`-48`, `ml-dsa-65`→`-49`, `ml-dsa-87`→`-50`) with distinct not-enabled vs unknown dispatch errors | `keys.SUPPORTED_SIG_ALGS`, `keys.verify_with_alg` | `didkey::SUPPORTED_SIG_ALGS`, `didkey::verify_with_alg` | `SUPPORTED_SIG_ALGS`, `verifyWithAlg` | Default offline builds enable `ed25519` only; PQ algorithms fail explicitly as registered-but-not-enabled |
+| Digest agility helpers (`sha256:`, `sha384:`, `sha512:`) | `canon.sha384_prefixed`, `canon.sha512_prefixed`, `canon.hash_prefixed` | `canon::sha384_prefixed`, `canon::sha512_prefixed`, `canon::hash_prefixed` | `sha384Prefixed`, `sha512Prefixed`, `hashPrefixed` | Zero new external dependencies (`hashlib` / `sha2` / WebCrypto) |
