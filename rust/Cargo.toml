@@ -32,7 +32,7 @@ path = "src/bin/continuity-receipt-anchor.rs"
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 ed25519-dalek = "3"
 sha2 = "0.10"
-sha1 = "0.10"
+sha1 = "0.11"
 ripemd = "0.1"
 bs58 = "0.5"
 base64 = "0.23"
