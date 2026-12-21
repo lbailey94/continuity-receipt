@@ -3,44 +3,75 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 3
     labels:
       - dependencies
     groups:
-      actions:
+      actions-minor-patch:
         applies-to: version-updates
+        update-types:
+          - minor
+          - patch
         patterns:
           - "*"
 
   - package-ecosystem: npm
     directory: "/js"
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 3
     labels:
       - dependencies
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+        patterns:
+          - "*"
 
   - package-ecosystem: cargo
     directory: "/rust"
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 3
     labels:
       - dependencies
-    # Holds ripemd/sha1/sha2 on digest 0.10.x (RustCrypto 0.10/0.11 lockstep).
+    groups:
+      cargo-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+        patterns:
+          - "*"
+    # RustCrypto lockstep: hold sha1/sha2 below 0.11 and ripemd below 0.2 while digest remains on 0.10.x.
     ignore:
-      - dependency-name: "ripemd"
-        versions: [">= 0.2.0"]
       - dependency-name: "sha1"
         versions: [">= 0.11.0"]
       - dependency-name: "sha2"
         versions: [">= 0.11.0"]
+      - dependency-name: "ripemd"
+        versions: [">= 0.2.0"]
 
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 2
     labels:
       - dependencies
+    groups:
+      pip-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+        patterns:
+          - "*"
