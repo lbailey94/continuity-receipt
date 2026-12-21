@@ -28,10 +28,14 @@ updates:
     open-pull-requests-limit: 3
     labels:
       - dependencies
-    # Holds ripemd on 0.1.x while sha1/sha2 remain on digest 0.10.x (RustCrypto lockstep).
+    # Holds ripemd/sha1/sha2 on digest 0.10.x (RustCrypto 0.10/0.11 lockstep).
     ignore:
       - dependency-name: "ripemd"
         versions: [">= 0.2.0"]
+      - dependency-name: "sha1"
+        versions: [">= 0.11.0"]
+      - dependency-name: "sha2"
+        versions: [">= 0.11.0"]
 
   - package-ecosystem: pip
     directory: "/"
