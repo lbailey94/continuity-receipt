@@ -298,18 +298,22 @@ export async function verifyBundle(
       fatal(result, "bad_signature", "missing or unsupported sig", rid);
     } else {
       const issuerId = isPlainObject(issuer) ? ("id" in issuer ? issuer["id"] : "") : "";
-      let message: Uint8Array | null = null;
-      try {
-        message = canonicalBytes(unsignedView(receipt));
-      } catch {
-        fatal(result, "bad_signature", "receipt is not canonically encodable", rid);
-      }
-      if (message !== null) {
-        if (
-          typeof issuerId !== "string" ||
-          !(await verifyEd25519(issuerId, message, sig["value"] as string))
-        ) {
-          fatal(result, "bad_signature", "signature does not verify", rid);
+      const sigKey = sig["key"];
+      if (typeof issuerId !== "string" || issuerId === "") {
+        fatal(result, "bad_signature", "missing issuer id", rid);
+      } else if (typeof sigKey !== "string" || sigKey !== issuerId) {
+        fatal(result, "bad_signature", "sig.key does not match issuer.id", rid);
+      } else {
+        let message: Uint8Array | null = null;
+        try {
+          message = canonicalBytes(unsignedView(receipt));
+        } catch {
+          fatal(result, "bad_signature", "receipt is not canonically encodable", rid);
+        }
+        if (message !== null) {
+          if (!(await verifyEd25519(issuerId, message, sig["value"] as string))) {
+            fatal(result, "bad_signature", "signature does not verify", rid);
+          }
         }
       }
     }

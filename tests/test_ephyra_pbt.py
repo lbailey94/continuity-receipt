@@ -20,14 +20,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 from typing import Any
 
-import pytest
+try:
+    import pytest
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, precondition, rule
+except ImportError as _exc:
+    raise unittest.SkipTest(f"optional PBT dependencies not installed: {_exc}") from _exc
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from hypothesis import given, settings
-from hypothesis import strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, precondition, rule
 
 from continuity_receipt import keys, records, strict_json, verification, verify
 from continuity_receipt.bundle import TaskChain
@@ -37,7 +42,10 @@ GATE_LITE_ROOT = Path("/home/lucas/Desktop/front burner/repos/MANDALA_OS/gate-li
 if GATE_LITE_ROOT.is_dir() and str(GATE_LITE_ROOT) not in sys.path:
     sys.path.insert(0, str(GATE_LITE_ROOT))
 
-from gate_lite import ipi_sanitizer, pqc_readiness, pre_command  # noqa: E402
+try:
+    from gate_lite import ipi_sanitizer, pqc_readiness, pre_command  # noqa: E402
+except ImportError as _exc:
+    raise unittest.SkipTest(f"external gate_lite repo not available: {_exc}") from _exc
 
 
 # ---------------------------------------------------------------------------

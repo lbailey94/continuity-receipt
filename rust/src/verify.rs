@@ -870,6 +870,33 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
             .and_then(|issuer| issuer.get("id"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let sig_key = sig
+            .and_then(|value| value.get("key"))
+            .and_then(Value::as_str);
+        if issuer.is_empty() {
+            fatal(
+                &mut result,
+                "bad_signature",
+                "missing issuer id",
+                receipt_id,
+            );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
+            continue;
+        }
+        if sig_key != Some(issuer) {
+            fatal(
+                &mut result,
+                "bad_signature",
+                "sig.key does not match issuer.id",
+                receipt_id,
+            );
+            if stopped(&result, fail_fast) {
+                return finish_result(result, options, Some(receipts), eval_valid);
+            }
+            continue;
+        }
         let signature = sig
             .and_then(|value| value.get("value"))
             .and_then(Value::as_str);
