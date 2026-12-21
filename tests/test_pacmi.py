@@ -20,7 +20,9 @@ class TestPACMIConformance(unittest.TestCase):
     def test_happy_bundle_evaluates_t1_through_t8_safe(self):
         report = pacmi.evaluate_pacmi(self.happy_bundle)
         self.assertIsNotNone(report.bundle_digest)
-        self.assertTrue(report.scitt_envelope_compliant)
+        self.assertTrue(report.cpr_signed_chain_ready)
+        self.assertFalse(report.scitt_rfc9943_cose_compliant)
+        self.assertFalse(report.scitt_envelope_compliant)
 
         # In-store default without off-store anchor: T01-T08 safe; T09 and T10 vulnerable
         threat_map = {t.code: t.status for t in report.threats}
@@ -58,6 +60,9 @@ class TestPACMIConformance(unittest.TestCase):
         self.assertIn("T10", output)
         self.assertIn("W3C 4-FIELD RESULT SCHEMA", output)
         self.assertIn("| Property | Evidence | Result | Detection point and treatment |", output)
+        self.assertIn("CPR JSON Signed-Chain:      READY", output)
+        self.assertIn("SCITT RFC 9942/9943 COSE:   NONCOMPLIANT (cpr-json only; no COSE/CBOR/vdp)", output)
+        self.assertNotIn("SCITT RFC 9942/9943 Format: COMPLIANT", output)
         self.assertIn("FINAL VERDICT", output)
 
     def test_vectors_26_pacmi_threat_matrix_and_counterfactuals(self):

@@ -355,11 +355,15 @@ def verify_bundle(
                 _fatal(result, "bad_signature", "missing or unsupported sig", rid)
             else:
                 issuer_id = issuer.get("id", "") if isinstance(issuer, dict) else ""
-                if message is None:
+                sig_key = sig.get("key")
+                if not isinstance(issuer_id, str) or not issuer_id:
+                    _fatal(result, "bad_signature", "missing issuer id", rid)
+                elif not isinstance(sig_key, str) or sig_key != issuer_id:
+                    _fatal(result, "bad_signature", "sig.key does not match issuer.id", rid)
+                elif message is None:
                     _fatal(result, "bad_signature", "receipt is not canonically encodable", rid)
-                else:
-                    if not isinstance(issuer_id, str) or not keys.verify(issuer_id, message, sig["value"]):
-                        _fatal(result, "bad_signature", "signature does not verify", rid)
+                elif not keys.verify(issuer_id, message, sig["value"]):
+                    _fatal(result, "bad_signature", "signature does not verify", rid)
 
         disclosure_map = bundle.get("disclosure_map")
         if not isinstance(disclosure_map, dict):

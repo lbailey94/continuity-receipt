@@ -72,6 +72,8 @@ class PACMIReport:
     score: str = "0/10"
     neutralized_count: int = 0
     total_attacks: int = 10
+    cpr_signed_chain_ready: bool = False
+    scitt_rfc9943_cose_compliant: bool = False
     scitt_envelope_compliant: bool = False
     offstore_anchor_present: bool = False
     erasure_commitment_present: bool = False
@@ -116,18 +118,22 @@ def evaluate_pacmi(
     if receipts:
         report.spec_version = receipts[0].get("spec")
 
-    # Check SCITT transparency envelope compliance (RFC 9942/9943 format compatibility)
-    has_valid_signatures = all(
+    # Check local CPR JSON signed-chain readiness (NOT RFC 9942/9943 COSE/CBOR/vdp wire compliance)
+    has_valid_signatures = bool(receipts) and all(
         isinstance(r.get("sig"), dict)
         and r["sig"].get("alg") == "ed25519"
         and isinstance(r["sig"].get("value"), str)
+        and bool(r["sig"].get("value"))
         for r in receipts
     )
-    has_canonical_roots = all(
+    has_canonical_roots = bool(receipts) and all(
         isinstance(r.get("task_id"), str) and isinstance(r.get("seq"), int)
         for r in receipts
     )
-    report.scitt_envelope_compliant = has_valid_signatures and has_canonical_roots
+    report.cpr_signed_chain_ready = has_valid_signatures and has_canonical_roots
+    # cpr-json does not emit/validate COSE_Sign1 (CBOR) envelopes or RFC 9942 vdp inclusion proofs
+    report.scitt_rfc9943_cose_compliant = False
+    report.scitt_envelope_compliant = False
 
     threat_evals: list[ThreatEvaluation] = []
 
@@ -436,7 +442,8 @@ def format_report_cli(report: PACMIReport, show_table: bool = False) -> str:
         f"  Target Task ID:             {report.task_id or 'unknown'}",
         f"  Bundle Digest:              {report.bundle_digest or 'uncomputed'}",
         f"  Spec Alignment:             {report.spec_version or 'continuity-receipt/0.5'}",
-        f"  SCITT RFC 9942/9943 Format: {'COMPLIANT' if report.scitt_envelope_compliant else 'NONCOMPLIANT'}",
+        f"  CPR JSON Signed-Chain:      {'READY' if report.cpr_signed_chain_ready else 'NOT READY'}",
+        f"  SCITT RFC 9942/9943 COSE:   {'COMPLIANT' if report.scitt_rfc9943_cose_compliant else 'NONCOMPLIANT (cpr-json only; no COSE/CBOR/vdp)'}",
         f"  Off-Store Anchor:           {'PRESENT' if report.offstore_anchor_present else 'ABSENT'}",
         f"  Erasure-Aware Commitment:   {'PRESENT' if report.erasure_commitment_present else 'ABSENT'}",
         "--------------------------------------------------------------------------------",
