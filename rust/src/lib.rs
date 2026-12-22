@@ -11,6 +11,7 @@ pub mod anchor;
 pub mod canon;
 pub mod didkey;
 pub mod disclose;
+pub mod mldsa87;
 pub mod revocations;
 pub mod scitt;
 pub mod strict_json;

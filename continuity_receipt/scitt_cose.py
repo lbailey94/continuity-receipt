@@ -437,7 +437,11 @@ def _verify_cose_envelope(
     *,
     expected_issuer_did: str | None = None,
     external_aad: bytes = b"",
+    mldsa87_provider: Any | None = None,
+    mldsa87_public_key: bytes | None = None,
 ) -> tuple[CoseVerifyResult, dict[Any, Any], bytes]:
+    from . import mldsa87
+
     res = CoseVerifyResult(valid=False)
     try:
         protected_bstr, unprotected, payload_bstr, sig_bytes, protected_map = _unwrap_cose_sign1(cose_bytes)
@@ -458,7 +462,9 @@ def _verify_cose_envelope(
         res.errors.append(f"unknown_algorithm:{cose_alg}")
         return res, unprotected, payload_bstr
     res.alg = alg_name
-    if alg_name not in keys.ENABLED_SIG_ALGS:
+    active_mldsa87 = mldsa87_provider if mldsa87_provider is not None else mldsa87.get_mldsa87_provider()
+    use_mldsa87 = alg_name == mldsa87.ML_DSA_87_ALG_NAME and active_mldsa87 is not None
+    if alg_name not in keys.ENABLED_SIG_ALGS and not use_mldsa87:
         res.errors.append(f"algorithm_not_enabled:{alg_name}")
         return res, unprotected, payload_bstr
 
@@ -496,6 +502,23 @@ def _verify_cose_envelope(
         return res, unprotected, payload_bstr
 
     to_sign = _sig_structure(protected_bstr, payload_bstr, external_aad)
+    if use_mldsa87:
+        if mldsa87_public_key is None:
+            res.errors.append("missing_mldsa87_public_key")
+            return res, unprotected, payload_bstr
+        ok, err_code = mldsa87.mldsa87_verify_bound(
+            kid_did,
+            mldsa87_public_key,
+            to_sign,
+            sig_bytes,
+            provider=active_mldsa87,
+        )
+        if not ok:
+            res.errors.append(err_code or "bad_signature")
+            return res, unprotected, payload_bstr
+        res.valid = True
+        return res, unprotected, payload_bstr
+
     sig_b64u = keys.b64u(sig_bytes)
     if not keys.verify_with_alg(alg_name, kid_did, to_sign, sig_b64u):
         res.errors.append("bad_signature")
@@ -505,17 +528,53 @@ def _verify_cose_envelope(
     return res, unprotected, payload_bstr
 
 
+def emit_cose_sign1_statement_mldsa87(
+    payload_bytes: bytes,
+    seed: bytes,
+    public_key: bytes,
+    *,
+    provider: Any | None = None,
+    content_type: str = MEDIA_TYPE_JSON,
+    sub: str | None = None,
+    iat: int = 0,
+    external_aad: bytes = b"",
+) -> bytes:
+    """Emit a COSE_Sign1 Signed Statement (#6.18) using a pluggable ML-DSA-87 provider."""
+    from . import mldsa87
+
+    kid_did = mldsa87.mldsa87_kid_from_pubkey(public_key)
+    cwt: dict[int, Any] = {CWT_ISS: kid_did}
+    if sub is not None:
+        cwt[CWT_SUB] = sub
+    if iat:
+        cwt[CWT_IAT] = iat
+    protected_map: dict[int, Any] = {
+        HDR_ALG: mldsa87.ML_DSA_87_COSE_ALG,
+        HDR_CONTENT_TYPE: content_type,
+        HDR_KID: kid_did.encode("utf-8"),
+        HDR_CWT_CLAIMS: cwt,
+    }
+    protected_bstr = cbor_encode(protected_map)
+    to_sign = _sig_structure(protected_bstr, bytes(payload_bytes), external_aad)
+    sig_bytes = mldsa87.mldsa87_sign(seed, to_sign, provider=provider)
+    return cbor_encode(CborTag(COSE_SIGN1_TAG, [protected_bstr, {}, bytes(payload_bytes), sig_bytes]))
+
+
 def verify_cose_sign1_statement(
     cose_bytes: bytes,
     *,
     expected_issuer_did: str | None = None,
     external_aad: bytes = b"",
+    mldsa87_provider: Any | None = None,
+    mldsa87_public_key: bytes | None = None,
 ) -> CoseVerifyResult:
     """Verify a COSE_Sign1 Signed Statement (#6.18)."""
     res, _unprotected, _payload = _verify_cose_envelope(
         cose_bytes,
         expected_issuer_did=expected_issuer_did,
         external_aad=external_aad,
+        mldsa87_provider=mldsa87_provider,
+        mldsa87_public_key=mldsa87_public_key,
     )
     return res
 
@@ -563,12 +622,16 @@ def verify_scitt_receipt(
     ts_pubkey_did: str,
     *,
     external_aad: bytes = b"",
+    mldsa87_provider: Any | None = None,
+    mldsa87_public_key: bytes | None = None,
 ) -> CoseVerifyResult:
     """Verify an RFC 9942 SCITT COSE Receipt and its vdp Merkle inclusion proof."""
     res, unprotected, payload_bstr = _verify_cose_envelope(
         receipt_cose_bytes,
         expected_issuer_did=ts_pubkey_did,
         external_aad=external_aad,
+        mldsa87_provider=mldsa87_provider,
+        mldsa87_public_key=mldsa87_public_key,
     )
     if not res.valid:
         return res

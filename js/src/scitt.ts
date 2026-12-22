@@ -5,6 +5,17 @@
  */
 import { sha256, sha256Prefixed, toHex } from "./hash.js";
 import { COSE_ALG_TO_NAME, ENABLED_SIG_ALGS, verifyWithAlg } from "./keys.js";
+import {
+  getMlDsa87Provider,
+  ML_DSA_87_ALG_NAME,
+  type MlDsa87Provider,
+  verifyMlDsa87Bound,
+} from "./mldsa87.js";
+
+export interface ScittVerifyOptions {
+  mldsa87Provider?: MlDsa87Provider | null;
+  mldsa87PublicKey?: Uint8Array | null;
+}
 
 export const MEDIA_TYPE_SIGNED_STATEMENT = "application/scitt-statement+cose";
 export const MEDIA_TYPE_SCITT_RECEIPT = "application/scitt-receipt+cose";
@@ -373,6 +384,7 @@ async function verifyEnvelope(
   coseBytes: Uint8Array,
   expectedIssuerDid: string | null,
   externalAad: Uint8Array,
+  options?: ScittVerifyOptions,
 ): Promise<{
   result: CoseVerifyResult;
   unprotected: Map<unknown, unknown>;
@@ -403,7 +415,9 @@ async function verifyEnvelope(
     return { result: res, unprotected, payloadBstr };
   }
   res.alg = algName;
-  if (!ENABLED_SIG_ALGS.has(algName)) {
+  const activeMlDsa87 = options?.mldsa87Provider ?? getMlDsa87Provider();
+  const useMlDsa87 = algName === ML_DSA_87_ALG_NAME && activeMlDsa87 !== null;
+  if (!ENABLED_SIG_ALGS.has(algName) && !useMlDsa87) {
     res.errors.push(`algorithm_not_enabled:${algName}`);
     return { result: res, unprotected, payloadBstr };
   }
@@ -453,6 +467,20 @@ async function verifyEnvelope(
   }
 
   const toSign = sigStructure(protectedBstr, payloadBstr, externalAad);
+  if (useMlDsa87) {
+    const pk = options?.mldsa87PublicKey;
+    if (!(pk instanceof Uint8Array)) {
+      res.errors.push("missing_mldsa87_public_key");
+      return { result: res, unprotected, payloadBstr };
+    }
+    const checked = await verifyMlDsa87Bound(kidDid, pk, toSign, sigBytes, activeMlDsa87);
+    if (!checked.valid) {
+      res.errors.push(checked.error ?? "bad_signature");
+      return { result: res, unprotected, payloadBstr };
+    }
+    res.valid = true;
+    return { result: res, unprotected, payloadBstr };
+  }
   const ok = await verifyWithAlg(algName, kidDid, toSign, b64uEncode(sigBytes));
   if (!ok) {
     res.errors.push("bad_signature");
@@ -467,8 +495,9 @@ export async function verifyCoseSign1Statement(
   coseBytes: Uint8Array,
   expectedIssuerDid: string | null = null,
   externalAad: Uint8Array = new Uint8Array(),
+  options?: ScittVerifyOptions,
 ): Promise<CoseVerifyResult> {
-  const { result } = await verifyEnvelope(coseBytes, expectedIssuerDid, externalAad);
+  const { result } = await verifyEnvelope(coseBytes, expectedIssuerDid, externalAad, options);
   return result;
 }
 
@@ -477,11 +506,13 @@ export async function verifyScittReceipt(
   statementCoseBytes: Uint8Array,
   tsPubkeyDid: string,
   externalAad: Uint8Array = new Uint8Array(),
+  options?: ScittVerifyOptions,
 ): Promise<CoseVerifyResult> {
   const { result: res, unprotected, payloadBstr } = await verifyEnvelope(
     receiptCoseBytes,
     tsPubkeyDid,
     externalAad,
+    options,
   );
   if (!res.valid) return res;
   res.valid = false;
