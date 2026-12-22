@@ -45,6 +45,7 @@ continuity-receipt-anchor = "continuity_receipt.anchor:main"
 continuity-receipt-verify-receipt = "continuity_receipt.verification:main"
 continuity-receipt-check-pacmi = "continuity_receipt.pacmi:main"
 cpr-memory = "continuity_receipt.memory_resume:main"
+cpr-sidecar = "continuity_receipt.audit_sidecar:main"
 
 [build-system]
 requires = ["setuptools>=77"]

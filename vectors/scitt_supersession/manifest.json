@@ -1,0 +1,22 @@
+{
+  "profile": "scitt.supersession.v1",
+  "cose_alg": -50,
+  "kid": "urn:cpr:akp:ml-dsa-87:sha384:660b3875637b67fbd2b4cccd53c703905ecc3939118b781b319d4b9b157f6f738d910efa648493bb831a510a7dea3942",
+  "pubkey_file": "mldsa87_pubkey.bin",
+  "vectors": [
+    {
+      "name": "01_supersession_chain_valid",
+      "file": "01_supersession_chain_valid.json",
+      "expected_valid": true,
+      "expected_status": "ACTIVE",
+      "expected_active_id": "vec-stmt-2"
+    },
+    {
+      "name": "02_revoked_chain",
+      "file": "02_revoked_chain.json",
+      "expected_valid": true,
+      "expected_status": "REVOKED",
+      "expected_active_id": null
+    }
+  ]
+}
