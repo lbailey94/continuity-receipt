@@ -111,4 +111,32 @@ export {
   VDP_LEAF_INDEX,
   VDP_INCLUSION_PATH,
 } from "./scitt.js";
-export type { CoseVerifyResult } from "./scitt.js";
+export type { CoseVerifyResult, ScittVerifyOptions } from "./scitt.js";
+export {
+  ML_DSA_87_ALG_NAME,
+  ML_DSA_87_COSE_ALG,
+  ML_DSA_87_PUBLIC_KEY_LEN,
+  ML_DSA_87_SIGNATURE_LEN,
+  ML_DSA_87_SEED_LEN,
+  COSE_KTY_AKP,
+  COSE_KEY_KTY,
+  COSE_KEY_KID,
+  COSE_KEY_ALG,
+  COSE_AKP_PUB,
+  COSE_AKP_PRIV,
+  ML_DSA_87_KID_PREFIX,
+  MlDsa87ValidationError,
+  registerMlDsa87Provider,
+  getMlDsa87Provider,
+  clearMlDsa87Provider,
+  validateMlDsa87PublicKey,
+  validateMlDsa87Signature,
+  validateMlDsa87Seed,
+  mldsa87KidFromPubkey,
+  signMlDsa87,
+  verifyMlDsa87,
+  verifyMlDsa87Bound,
+  validateCoSignEntries,
+  DeterministicMockMlDsa87Provider,
+} from "./mldsa87.js";
+export type { MlDsa87Provider, CoSigEntry, CoSignSummary } from "./mldsa87.js";

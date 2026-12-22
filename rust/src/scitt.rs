@@ -11,6 +11,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::didkey;
+use crate::mldsa87;
 
 pub const MEDIA_TYPE_SIGNED_STATEMENT: &str = "application/scitt-statement+cose";
 pub const MEDIA_TYPE_SCITT_RECEIPT: &str = "application/scitt-receipt+cose";
@@ -501,6 +502,8 @@ fn verify_envelope(
     cose_bytes: &[u8],
     expected_issuer_did: Option<&str>,
     external_aad: &[u8],
+    mldsa87_provider: Option<&dyn mldsa87::MlDsa87Provider>,
+    mldsa87_public_key: Option<&[u8]>,
 ) -> (CoseVerifyResult, Vec<(CborValue, CborValue)>, Vec<u8>) {
     let mut res = CoseVerifyResult::empty();
     let (protected_bstr, unprotected, payload_bstr, sig_bytes, protected_map) =
@@ -525,7 +528,8 @@ fn verify_envelope(
         return (res, unprotected, payload_bstr);
     };
     res.alg = Some(alg_name.to_string());
-    if !didkey::ENABLED_SIG_ALGS.contains(&alg_name) {
+    let use_mldsa87 = alg_name == mldsa87::ML_DSA_87_ALG_NAME && mldsa87_provider.is_some();
+    if !didkey::ENABLED_SIG_ALGS.contains(&alg_name) && !use_mldsa87 {
         res.errors.push(format!("algorithm_not_enabled:{alg_name}"));
         return (res, unprotected, payload_bstr);
     }
@@ -585,6 +589,18 @@ fn verify_envelope(
             return (res, unprotected, payload_bstr);
         }
     };
+    if use_mldsa87 {
+        let Some(pk) = mldsa87_public_key else {
+            res.errors.push("missing_mldsa87_public_key".to_string());
+            return (res, unprotected, payload_bstr);
+        };
+        match mldsa87::verify_mldsa87_bound(mldsa87_provider, &kid_did, pk, &to_sign, &sig_bytes) {
+            Ok(true) => res.valid = true,
+            Ok(false) => res.errors.push("bad_signature".to_string()),
+            Err(err) => res.errors.push(err.to_string()),
+        }
+        return (res, unprotected, payload_bstr);
+    }
     let sig_b64u = URL_SAFE_NO_PAD.encode(&sig_bytes);
     match didkey::verify_with_alg(alg_name, &kid_did, &to_sign, &sig_b64u) {
         Ok(true) => {
@@ -608,7 +624,24 @@ pub fn verify_cose_sign1_statement(
     expected_issuer_did: Option<&str>,
     external_aad: &[u8],
 ) -> CoseVerifyResult {
-    let (res, _, _) = verify_envelope(cose_bytes, expected_issuer_did, external_aad);
+    let (res, _, _) = verify_envelope(cose_bytes, expected_issuer_did, external_aad, None, None);
+    res
+}
+
+pub fn verify_cose_sign1_statement_with_provider(
+    cose_bytes: &[u8],
+    expected_issuer_did: Option<&str>,
+    external_aad: &[u8],
+    mldsa87_provider: Option<&dyn mldsa87::MlDsa87Provider>,
+    mldsa87_public_key: Option<&[u8]>,
+) -> CoseVerifyResult {
+    let (res, _, _) = verify_envelope(
+        cose_bytes,
+        expected_issuer_did,
+        external_aad,
+        mldsa87_provider,
+        mldsa87_public_key,
+    );
     res
 }
 
@@ -618,8 +651,31 @@ pub fn verify_scitt_receipt(
     ts_pubkey_did: &str,
     external_aad: &[u8],
 ) -> CoseVerifyResult {
-    let (mut res, unprotected, payload_bstr) =
-        verify_envelope(receipt_cose_bytes, Some(ts_pubkey_did), external_aad);
+    verify_scitt_receipt_with_provider(
+        receipt_cose_bytes,
+        statement_cose_bytes,
+        ts_pubkey_did,
+        external_aad,
+        None,
+        None,
+    )
+}
+
+pub fn verify_scitt_receipt_with_provider(
+    receipt_cose_bytes: &[u8],
+    statement_cose_bytes: &[u8],
+    ts_pubkey_did: &str,
+    external_aad: &[u8],
+    mldsa87_provider: Option<&dyn mldsa87::MlDsa87Provider>,
+    mldsa87_public_key: Option<&[u8]>,
+) -> CoseVerifyResult {
+    let (mut res, unprotected, payload_bstr) = verify_envelope(
+        receipt_cose_bytes,
+        Some(ts_pubkey_did),
+        external_aad,
+        mldsa87_provider,
+        mldsa87_public_key,
+    );
     if !res.valid {
         return res;
     }

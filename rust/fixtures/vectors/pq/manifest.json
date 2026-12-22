@@ -1,0 +1,40 @@
+{
+  "spec": "scitt-pr4-mldsa87-test-only",
+  "warning": "Deterministic mock provider vectors for cross-runtime structural/dispatch parity ONLY. NOT cryptographic FIPS 204 signatures.",
+  "alg": "ml-dsa-87",
+  "cose_alg": -50,
+  "public_key_file": "mldsa87_pubkey.bin",
+  "public_key_len": 2592,
+  "signature_len": 4627,
+  "kid": "urn:cpr:akp:ml-dsa-87:sha384:71ce0fcdc4cc310d292b7564987d98bde217aa24c9aec110204cf645da05901f95276c1cbf05d440aaf12dbe49cd5316",
+  "vectors": [
+    {
+      "file": "01_mldsa87_statement_valid.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_with_provider": true,
+      "expected_error_with_provider": null
+    },
+    {
+      "file": "02_mldsa87_statement_bad_sig_len.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_with_provider": false,
+      "expected_error_with_provider": "invalid_signature_length:4626"
+    },
+    {
+      "file": "03_mldsa87_statement_tampered_payload.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_with_provider": false,
+      "expected_error_with_provider": "bad_signature"
+    },
+    {
+      "file": "04_mldsa87_statement_kid_mismatch.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_with_provider": false,
+      "expected_error_with_provider": "akp_kid_mismatch"
+    }
+  ]
+}
