@@ -1,0 +1,55 @@
+{
+  "spec": "scitt-rfc9943-9942-pr3",
+  "issuer_did": "did:key:z6Mkv222QjzPgZtXM7VTN5GQ8suugFHfVztwBK3of2mfF2fr",
+  "ts_did": "did:key:z6MkpMxW4LUPG6pf4nwBGrp4YpVadMK2dBmacPoUhiyd9RHv",
+  "vectors": [
+    {
+      "file": "01_statement_valid.cbor",
+      "kind": "statement",
+      "expected_valid": true,
+      "expected_alg": "ed25519",
+      "expected_error": null
+    },
+    {
+      "file": "02_receipt_valid_single.cbor",
+      "kind": "receipt",
+      "statement": "01_statement_valid.cbor",
+      "expected_valid": true,
+      "tree_size": 1,
+      "leaf_index": 0,
+      "expected_error": null
+    },
+    {
+      "file": "03_receipt_valid_multi.cbor",
+      "kind": "receipt",
+      "statement": "01_statement_valid.cbor",
+      "expected_valid": true,
+      "tree_size": 4,
+      "leaf_index": 2,
+      "expected_error": null
+    },
+    {
+      "file": "04_receipt_tampered_path.cbor",
+      "kind": "receipt",
+      "statement": "01_statement_valid.cbor",
+      "expected_valid": false,
+      "tree_size": 4,
+      "leaf_index": 2,
+      "expected_error": "merkle_root_mismatch"
+    },
+    {
+      "file": "05_statement_tampered_payload.cbor",
+      "kind": "statement",
+      "expected_valid": false,
+      "expected_alg": "ed25519",
+      "expected_error": "bad_signature"
+    },
+    {
+      "file": "06_statement_mldsa87_unenabled.cbor",
+      "kind": "statement",
+      "expected_valid": false,
+      "expected_alg": "ml-dsa-87",
+      "expected_error": "algorithm_not_enabled:ml-dsa-87"
+    }
+  ]
+}

@@ -34,7 +34,7 @@ import {
   StrictJsonNestingError,
 } from "./strict_json.js";
 
-export const ANCHOR_TYPES: readonly string[] = ["opentimestamps", "public-chain", "custom"];
+export const ANCHOR_TYPES: readonly string[] = ["opentimestamps", "public-chain", "scitt", "custom"];
 export const PROVENANCE_PREFIXES: readonly string[] = ["sha256:", "merkle-sha256:"];
 export const MAX_RECEIPTS = 10_000;
 export const MAX_NESTING_DEPTH = 64;

@@ -37,7 +37,7 @@ pub const RECORD_TYPES: [&str; 11] = [
     "authority.grant",
 ];
 
-const ANCHOR_TYPES: [&str; 3] = ["opentimestamps", "public-chain", "custom"];
+const ANCHOR_TYPES: [&str; 4] = ["opentimestamps", "public-chain", "scitt", "custom"];
 const PROVENANCE_PREFIXES: [&str; 2] = ["sha256:", "merkle-sha256:"];
 /// 0.4: record types an `agreement.accept` binds.
 const BOUND_TYPES: [&str; 4] = [

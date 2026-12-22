@@ -15,7 +15,7 @@ from .bundle import receipt_digest
 from .canon import canonical_bytes, commit_field, sha256_prefixed
 from .revocations import merge_statements, verify_statements
 
-ANCHOR_TYPES = ("opentimestamps", "public-chain", "custom")
+ANCHOR_TYPES = ("opentimestamps", "public-chain", "scitt", "custom")
 PROVENANCE_PREFIXES = ("sha256:", "merkle-sha256:")
 MAX_RECEIPTS = 10_000
 MAX_NESTING_DEPTH = 64

@@ -85,3 +85,30 @@ export {
   MAX_BUNDLE_BYTES,
 } from "./verify.js";
 export type { Verdict, VerifyError, VerifyOptions } from "./verify.js";
+export {
+  cborEncode,
+  cborDecode,
+  CborTag,
+  CborError,
+  merkleLeafHash,
+  merkleNodeHash,
+  computeMerkleRootFromProof,
+  verifyCoseSign1Statement,
+  verifyScittReceipt,
+  MEDIA_TYPE_SIGNED_STATEMENT,
+  MEDIA_TYPE_SCITT_RECEIPT,
+  MEDIA_TYPE_JSON,
+  COSE_SIGN1_TAG,
+  HDR_ALG,
+  HDR_CONTENT_TYPE,
+  HDR_KID,
+  HDR_CWT_CLAIMS,
+  HDR_VDP,
+  CWT_ISS,
+  CWT_SUB,
+  CWT_IAT,
+  VDP_TREE_SIZE,
+  VDP_LEAF_INDEX,
+  VDP_INCLUSION_PATH,
+} from "./scitt.js";
+export type { CoseVerifyResult } from "./scitt.js";

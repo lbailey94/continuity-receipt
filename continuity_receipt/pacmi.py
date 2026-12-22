@@ -100,6 +100,10 @@ def _simulate_attack_refusal(bundle: dict[str, Any], mutator) -> bool:
 def evaluate_pacmi(
     bundle_data: dict[str, Any],
     offstore_anchor: dict[str, Any] | None = None,
+    *,
+    scitt_statement_cose: bytes | None = None,
+    scitt_receipt_cose: bytes | None = None,
+    scitt_ts_pubkey_did: str | None = None,
 ) -> PACMIReport:
     """Evaluates a Continuity Receipt bundle against the 10-point PACMI threat matrix."""
     report = PACMIReport()
@@ -131,9 +135,37 @@ def evaluate_pacmi(
         for r in receipts
     )
     report.cpr_signed_chain_ready = has_valid_signatures and has_canonical_roots
-    # cpr-json does not emit/validate COSE_Sign1 (CBOR) envelopes or RFC 9942 vdp inclusion proofs
-    report.scitt_rfc9943_cose_compliant = False
-    report.scitt_envelope_compliant = False
+    # Truthful SCITT bridge: only mark compliant when a COSE_Sign1 statement AND
+    # RFC 9942 vdp receipt actually validate against a caller-supplied TS key
+    # AND the statement payload digest matches this bundle or one of its receipts.
+    scitt_ok = False
+    if (
+        scitt_statement_cose is not None
+        and scitt_receipt_cose is not None
+        and isinstance(scitt_ts_pubkey_did, str)
+        and bool(scitt_ts_pubkey_did)
+    ):
+        from . import scitt_cose
+
+        stmt_res = scitt_cose.verify_cose_sign1_statement(scitt_statement_cose)
+        rcpt_res = (
+            scitt_cose.verify_scitt_receipt(
+                scitt_receipt_cose, scitt_statement_cose, scitt_ts_pubkey_did
+            )
+            if stmt_res.valid
+            else None
+        )
+        if stmt_res.valid and rcpt_res is not None and rcpt_res.valid and stmt_res.payload_digest:
+            candidate_digests = {report.bundle_digest}
+            for r in receipts:
+                if isinstance(r, dict):
+                    try:
+                        candidate_digests.add(sha256_prefixed(canonical_bytes(r)))
+                    except Exception:
+                        pass
+            scitt_ok = stmt_res.payload_digest in candidate_digests
+    report.scitt_rfc9943_cose_compliant = scitt_ok
+    report.scitt_envelope_compliant = scitt_ok
 
     threat_evals: list[ThreatEvaluation] = []
 
@@ -443,7 +475,7 @@ def format_report_cli(report: PACMIReport, show_table: bool = False) -> str:
         f"  Bundle Digest:              {report.bundle_digest or 'uncomputed'}",
         f"  Spec Alignment:             {report.spec_version or 'continuity-receipt/0.5'}",
         f"  CPR JSON Signed-Chain:      {'READY' if report.cpr_signed_chain_ready else 'NOT READY'}",
-        f"  SCITT RFC 9942/9943 COSE:   {'COMPLIANT' if report.scitt_rfc9943_cose_compliant else 'NONCOMPLIANT (cpr-json only; no COSE/CBOR/vdp)'}",
+        f"  SCITT RFC 9942/9943 COSE:   {'COMPLIANT (COSE_Sign1 + RFC 9942 vdp verified)' if report.scitt_rfc9943_cose_compliant else 'NONCOMPLIANT (cpr-json only; no COSE/CBOR/vdp)'}",
         f"  Off-Store Anchor:           {'PRESENT' if report.offstore_anchor_present else 'ABSENT'}",
         f"  Erasure-Aware Commitment:   {'PRESENT' if report.erasure_commitment_present else 'ABSENT'}",
         "--------------------------------------------------------------------------------",
