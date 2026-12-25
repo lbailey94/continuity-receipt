@@ -148,7 +148,8 @@
     "anchor": "continuity-receipt-anchor",
     "verify_receipt": "continuity-receipt-verify-receipt",
     "check_pacmi": "continuity-receipt-check-pacmi",
-    "experimental_memory": "cpr-memory"
+    "experimental_memory": "cpr-memory",
+    "audit_sidecar": "cpr-sidecar"
   },
   "experimental_memory_receiver": {
     "status": "local candidate",
