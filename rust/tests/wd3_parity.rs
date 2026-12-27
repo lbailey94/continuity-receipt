@@ -337,8 +337,8 @@ fn eval_time_and_offline_revocation_snapshot_replay() {
     let doc1 = tmp.join("rev1.json");
     let doc2 = tmp.join("rev2.json");
     // Include duplicate stmt_future across both docs to verify canonical deduplication.
-    write_revocation_doc(&doc1, &[stmt_future.clone()]);
-    write_revocation_doc(&doc2, &[stmt_future.clone()]);
+    write_revocation_doc(&doc1, std::slice::from_ref(&stmt_future));
+    write_revocation_doc(&doc2, std::slice::from_ref(&stmt_future));
 
     let merged = load_and_merge(&[
         doc1.to_string_lossy().into_owned(),

@@ -1,0 +1,43 @@
+{
+  "spec": "scitt-fips204-mldsa87-parity-v1",
+  "note": "Real NIST FIPS 204 ML-DSA-87 COSE_Sign1 (#6.18) parity vectors generated deterministically via fips204 0.5.0.",
+  "alg": "ml-dsa-87",
+  "cose_alg": -50,
+  "public_key_file": "mldsa87_pubkey.bin",
+  "public_key_len": 2592,
+  "signature_len": 4627,
+  "kid": "urn:cpr:akp:ml-dsa-87:sha384:3b5b38963b5d08b0f787438b8917c215eb70311c4809542bbbdc5d8bc67e0ba0e5399a6b3747a48fed3cdf84d2a24d74",
+  "payload_digest": "sha256:4e32753edb48b8dc363bd35cfbb9ccce0bd5531ad17cc107f55fc717f776fc58",
+  "sig_structure_sha256": "sha256:93bf28849c2493e3061ad2afee32becf01325bc4621a776adb6571a3bf205315",
+  "signature_sha256": "sha256:38432e6ab05223bcfd99896d0cd62be4a081d9538a3e7cd35a5f64a3d6317c7c",
+  "vectors": [
+    {
+      "file": "01_fips204_statement_valid.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_fips204": true,
+      "expected_error_fips204": null
+    },
+    {
+      "file": "02_fips204_statement_tampered_sig.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_fips204": false,
+      "expected_error_fips204": "bad_signature"
+    },
+    {
+      "file": "03_fips204_statement_tampered_payload.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_fips204": false,
+      "expected_error_fips204": "bad_signature"
+    },
+    {
+      "file": "04_fips204_statement_kid_mismatch.cbor",
+      "expected_valid_without_provider": false,
+      "expected_error_without_provider": "algorithm_not_enabled:ml-dsa-87",
+      "expected_valid_fips204": false,
+      "expected_error_fips204": "akp_kid_mismatch"
+    }
+  ]
+}

@@ -297,7 +297,7 @@ fn check_06_body(
     if record_type != "authority.grant" {
         return;
     }
-    if body.get("grant_id").and_then(Value::as_str).map_or(true, str::is_empty) {
+    if body.get("grant_id").and_then(Value::as_str).is_none_or(str::is_empty) {
         fatal(result, "malformed", "grant_id must be nonempty text".to_string(), receipt_id);
         if stopped(result, fail_fast) {
             return;
@@ -327,7 +327,7 @@ fn check_06_body(
             return;
         }
     }
-    if body.get("agent").and_then(Value::as_str).map_or(true, str::is_empty) {
+    if body.get("agent").and_then(Value::as_str).is_none_or(str::is_empty) {
         fatal(result, "malformed", "agent must be a nonempty identifier".to_string(), receipt_id);
         if stopped(result, fail_fast) {
             return;

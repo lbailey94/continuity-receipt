@@ -5,7 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Independent Rust verifier for Causal Provenance Receipts (CPR / continuity-receipt 0.1-0.6) bundles"
 repository = "https://github.com/lbailey94/continuity-receipt"
-homepage = "https://github.com/lbailey94/continuity-receipt"
 readme = "README.md"
 keywords = ["cpr", "causal-provenance", "continuity", "verification", "ed25519"]
 categories = ["cryptography", "encoding"]
@@ -36,6 +35,7 @@ sha1 = "0.10"
 ripemd = "0.1"
 bs58 = "0.5"
 base64 = "0.23"
+fips204 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
 getrandom = "0.4"
 
 [dev-dependencies]

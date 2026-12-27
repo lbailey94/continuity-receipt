@@ -9,6 +9,7 @@ import unittest
 from continuity_receipt import keys, mldsa87, scitt_cose
 
 VECTORS_PQ = Path(__file__).resolve().parent.parent / "vectors" / "pq"
+VECTORS_PQ_FIPS204 = Path(__file__).resolve().parent.parent / "vectors" / "pq_fips204"
 
 
 class MlDsa87Tests(unittest.TestCase):
@@ -113,6 +114,70 @@ class MlDsa87Tests(unittest.TestCase):
         res = scitt_cose.verify_cose_sign1_statement(cose_bytes, mldsa87_public_key=pk)
         self.assertTrue(res.valid)
         self.assertEqual(res.errors, [])
+
+    def test_fips204_golden_vector_cross_runtime_parity(self) -> None:
+        manifest = json.loads((VECTORS_PQ_FIPS204 / "manifest.json").read_text())
+        pk = (VECTORS_PQ_FIPS204 / manifest["public_key_file"]).read_bytes()
+        self.assertEqual(len(pk), mldsa87.ML_DSA_87_PUBLIC_KEY_LEN)
+        self.assertEqual(mldsa87.mldsa87_kid_from_pubkey(pk), manifest["kid"])
+
+        valid_bytes = (VECTORS_PQ_FIPS204 / "01_fips204_statement_valid.cbor").read_bytes()
+        protected_bstr, _unprotected, payload_bstr, sig_bytes, protected_map = (
+            scitt_cose._unwrap_cose_sign1(valid_bytes)
+        )
+        self.assertEqual(protected_map[scitt_cose.HDR_ALG], -50)
+        self.assertEqual(protected_map[scitt_cose.HDR_KID].decode("utf-8"), manifest["kid"])
+        self.assertEqual(len(sig_bytes), mldsa87.ML_DSA_87_SIGNATURE_LEN)
+        self.assertEqual("sha256:" + hashlib.sha256(payload_bstr).hexdigest(), manifest["payload_digest"])
+        expected_to_sign = scitt_cose._sig_structure(protected_bstr, payload_bstr, b"")
+        self.assertEqual(
+            "sha256:" + hashlib.sha256(expected_to_sign).hexdigest(),
+            manifest["sig_structure_sha256"],
+        )
+        self.assertEqual(
+            "sha256:" + hashlib.sha256(sig_bytes).hexdigest(),
+            manifest["signature_sha256"],
+        )
+
+        class _PinnedFips204OracleProvider:
+            name = "pinned-fips204-golden-oracle"
+
+            def sign(self, seed: bytes, message: bytes) -> bytes:
+                raise NotImplementedError("verify-only oracle")
+
+            def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+                return public_key == pk and message == expected_to_sign and signature == sig_bytes
+
+        oracle = _PinnedFips204OracleProvider()
+        for entry in manifest["vectors"]:
+            cose_bytes = (VECTORS_PQ_FIPS204 / entry["file"]).read_bytes()
+            res_off = scitt_cose.verify_cose_sign1_statement(cose_bytes)
+            self.assertEqual(res_off.valid, entry["expected_valid_without_provider"], entry["file"])
+            self.assertIn(entry["expected_error_without_provider"], res_off.errors, entry["file"])
+
+            res_on = scitt_cose.verify_cose_sign1_statement(
+                cose_bytes,
+                mldsa87_provider=oracle,
+                mldsa87_public_key=pk,
+            )
+            self.assertEqual(res_on.valid, entry["expected_valid_fips204"], entry["file"])
+            if entry["expected_error_fips204"] is None:
+                self.assertEqual(res_on.errors, [], entry["file"])
+                self.assertEqual(res_on.kid, manifest["kid"], entry["file"])
+            else:
+                self.assertIn(entry["expected_error_fips204"], res_on.errors, entry["file"])
+
+        # Hybrid co-sign metadata validation with real FIPS 204 ML-DSA-87 signature bytes
+        cosign_summary = mldsa87.validate_cosign_entries(
+            [
+                {"alg": "ed25519", "key": "did:key:z6Mkv222QjzPgZtXM7VTN5GQ8suugFHfVztwBK3of2mfF2fr", "value": keys.b64u(b"\x11" * 64)},
+                {"alg": "ml-dsa-87", "key": manifest["kid"], "value": keys.b64u(sig_bytes)},
+            ]
+        )
+        self.assertTrue(cosign_summary.valid, cosign_summary.errors)
+        self.assertTrue(cosign_summary.is_hybrid)
+        self.assertTrue(cosign_summary.has_pq)
+        self.assertEqual(cosign_summary.algs, ("ed25519", "ml-dsa-87"))
 
 
 if __name__ == "__main__":

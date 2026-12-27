@@ -83,7 +83,7 @@ impl CborValue {
     }
 }
 
-pub fn map_get_int<'a>(entries: &'a [(CborValue, CborValue)], key: i64) -> Option<&'a CborValue> {
+pub fn map_get_int(entries: &[(CborValue, CborValue)], key: i64) -> Option<&CborValue> {
     entries.iter().find_map(|(k, v)| {
         if k.as_i64() == Some(key) {
             Some(v)
@@ -458,9 +458,15 @@ fn sig_structure(protected_bstr: &[u8], payload_bstr: &[u8], external_aad: &[u8]
     ]))
 }
 
-fn unwrap_cose_sign1(
-    cose_bytes: &[u8],
-) -> Result<(Vec<u8>, Vec<(CborValue, CborValue)>, Vec<u8>, Vec<u8>, Vec<(CborValue, CborValue)>), CborError> {
+type CoseSign1Parts = (
+    Vec<u8>,
+    Vec<(CborValue, CborValue)>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<(CborValue, CborValue)>,
+);
+
+fn unwrap_cose_sign1(cose_bytes: &[u8]) -> Result<CoseSign1Parts, CborError> {
     let obj = cbor_decode(cose_bytes)?;
     let CborValue::Tag(tag, inner) = obj else {
         return Err(CborError("expected CBOR tag 18 (COSE_Sign1)".to_string()));
@@ -528,7 +534,8 @@ fn verify_envelope(
         return (res, unprotected, payload_bstr);
     };
     res.alg = Some(alg_name.to_string());
-    let use_mldsa87 = alg_name == mldsa87::ML_DSA_87_ALG_NAME && mldsa87_provider.is_some();
+    let use_mldsa87 = alg_name == mldsa87::ML_DSA_87_ALG_NAME
+        && (mldsa87_provider.is_some() || mldsa87_public_key.is_some());
     if !didkey::ENABLED_SIG_ALGS.contains(&alg_name) && !use_mldsa87 {
         res.errors.push(format!("algorithm_not_enabled:{alg_name}"));
         return (res, unprotected, payload_bstr);
@@ -617,6 +624,80 @@ fn verify_envelope(
         }
     }
     (res, unprotected, payload_bstr)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoseStatementMetadata<'a> {
+    pub content_type: &'a str,
+    pub sub: Option<&'a str>,
+    pub iat: i64,
+    pub external_aad: &'a [u8],
+}
+
+impl Default for CoseStatementMetadata<'_> {
+    fn default() -> Self {
+        Self {
+            content_type: MEDIA_TYPE_JSON,
+            sub: None,
+            iat: 0,
+            external_aad: &[],
+        }
+    }
+}
+
+pub fn emit_cose_sign1_statement_mldsa87(
+    payload_bytes: &[u8],
+    seed: &[u8],
+    public_key: &[u8],
+    mldsa87_provider: Option<&dyn mldsa87::MlDsa87Provider>,
+    meta: &CoseStatementMetadata<'_>,
+) -> Result<Vec<u8>, String> {
+    let kid_did = mldsa87::mldsa87_kid_from_pubkey(public_key).map_err(|e| e.to_string())?;
+    let mut cwt = vec![(CborValue::Unsigned(CWT_ISS as u64), CborValue::Text(kid_did.clone()))];
+    if let Some(sub_val) = meta.sub {
+        cwt.push((CborValue::Unsigned(CWT_SUB as u64), CborValue::Text(sub_val.to_string())));
+    }
+    if meta.iat != 0 {
+        let iat_val = if meta.iat >= 0 {
+            CborValue::Unsigned(meta.iat as u64)
+        } else {
+            CborValue::Negative(meta.iat as i128)
+        };
+        cwt.push((CborValue::Unsigned(CWT_IAT as u64), iat_val));
+    }
+    let protected_map = CborValue::Map(vec![
+        (
+            CborValue::Unsigned(HDR_ALG as u64),
+            CborValue::Negative(mldsa87::ML_DSA_87_COSE_ALG as i128),
+        ),
+        (
+            CborValue::Unsigned(HDR_CONTENT_TYPE as u64),
+            CborValue::Text(meta.content_type.to_string()),
+        ),
+        (
+            CborValue::Unsigned(HDR_KID as u64),
+            CborValue::Bytes(kid_did.into_bytes()),
+        ),
+        (
+            CborValue::Unsigned(HDR_CWT_CLAIMS as u64),
+            CborValue::Map(cwt),
+        ),
+    ]);
+    let protected_bstr = cbor_encode(&protected_map).map_err(|e| e.to_string())?;
+    let to_sign =
+        sig_structure(&protected_bstr, payload_bytes, meta.external_aad).map_err(|e| e.to_string())?;
+    let sig_bytes =
+        mldsa87::sign_mldsa87(mldsa87_provider, seed, &to_sign).map_err(|e| e.to_string())?;
+    cbor_encode(&CborValue::Tag(
+        COSE_SIGN1_TAG,
+        Box::new(CborValue::Array(vec![
+            CborValue::Bytes(protected_bstr),
+            CborValue::Map(Vec::new()),
+            CborValue::Bytes(payload_bytes.to_vec()),
+            CborValue::Bytes(sig_bytes),
+        ])),
+    ))
+    .map_err(|e| e.to_string())
 }
 
 pub fn verify_cose_sign1_statement(
