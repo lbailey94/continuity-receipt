@@ -14,10 +14,15 @@ pub mod disclose;
 pub mod mldsa87;
 pub mod revocations;
 pub mod scitt;
+pub mod stiefel_ns3s;
 pub mod strict_json;
 pub mod verification;
 pub mod verify;
 
 pub use revocations::{load_and_merge, load_statements, merge_statements, RevocationError};
+pub use stiefel_ns3s::{
+    apply_revocation_statements, StiefelError, StiefelInt8Vault, StiefelVaultLedger,
+    MAX_SIDECAR_BYTES, MAX_VAULT_BYTES, NS3S_MAGIC_V1, NS3S_MAGIC_V2,
+};
 pub use verification::{verify_verification_receipt, VerificationReceiptResult};
 pub use verify::{verify_bundle, verify_bundle_with_options, VerifyOptions, VerifyResult};

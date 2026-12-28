@@ -1,0 +1,414 @@
+//! Integration tests for Law 7 Stiefel `.ns3s` O(1) unlearning ledger,
+//! bounded v1/v2 binary codecs, fail-closed header validation, and CPR
+//! revocation statement bridging.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use continuity_receipt::canon::canonical_bytes;
+use continuity_receipt::disclose::{deterministic_seed, did_from_signing_key};
+use continuity_receipt::{
+    apply_revocation_statements, StiefelError, StiefelInt8Vault, StiefelVaultLedger,
+    MAX_SIDECAR_BYTES, MAX_VAULT_BYTES, NS3S_MAGIC_V1, NS3S_MAGIC_V2,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Map, Value};
+
+const LAYER_NAME: &str = "blk0.attn_q";
+
+fn orthonormal_pair(dim: usize, rank: usize, seed_offset: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut u_cols = Vec::with_capacity(rank);
+    let mut v_cols = Vec::with_capacity(rank);
+    for r in 0..rank {
+        let mut u = vec![0.0_f64; dim];
+        let mut v = vec![0.0_f64; dim];
+        let i0 = (seed_offset * rank + r) % dim;
+        let i1 = (i0 + 1) % dim;
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        u[i0] = inv_sqrt2;
+        u[i1] = if (r + seed_offset).is_multiple_of(2) {
+            inv_sqrt2
+        } else {
+            -inv_sqrt2
+        };
+        let j0 = (i0 + 3) % dim;
+        let j1 = (j0 + 5) % dim;
+        v[j0] = inv_sqrt2;
+        v[j1] = if r.is_multiple_of(2) { -inv_sqrt2 } else { inv_sqrt2 };
+        u_cols.push(u);
+        v_cols.push(v);
+    }
+    (u_cols, v_cols)
+}
+
+fn make_vault(vault_id: u64, dim: usize, rank: usize, gain: f64) -> StiefelInt8Vault {
+    let (u_cols, v_cols) = orthonormal_pair(dim, rank, vault_id as usize);
+    StiefelInt8Vault::from_orthonormal_factors(
+        vault_id,
+        LAYER_NAME,
+        dim,
+        dim,
+        &u_cols,
+        &v_cols,
+        gain,
+        rank * 4,
+    )
+    .expect("construct StiefelInt8Vault")
+}
+
+struct V1LayerSpec<'a> {
+    n_vaults: u32,
+    layer_name: &'a str,
+    d_out: u32,
+    d_in: u32,
+    rank: u32,
+    s_fp32: &'a [f32],
+    u_scales: &'a [f32],
+    v_scales: &'a [f32],
+    u_i8: &'a [i8],
+    v_i8: &'a [i8],
+}
+
+fn encode_v1_single_layer(spec: &V1LayerSpec<'_>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(NS3S_MAGIC_V1);
+    buf.extend_from_slice(&spec.n_vaults.to_le_bytes());
+    buf.extend_from_slice(&1_u32.to_le_bytes());
+    buf.extend_from_slice(&(spec.layer_name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(spec.layer_name.as_bytes());
+    buf.extend_from_slice(&spec.d_out.to_le_bytes());
+    buf.extend_from_slice(&spec.d_in.to_le_bytes());
+    buf.extend_from_slice(&spec.rank.to_le_bytes());
+    for &s in spec.s_fp32 {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    for &s in spec.u_scales {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    for &s in spec.v_scales {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    for &b in spec.u_i8 {
+        buf.push(b as u8);
+    }
+    for &b in spec.v_i8 {
+        buf.push(b as u8);
+    }
+    buf
+}
+
+fn sign_cpr_revocation(
+    key: &SigningKey,
+    revoked_at: &str,
+    extra_fields: &[(&str, Value)],
+) -> Value {
+    let did = did_from_signing_key(key);
+    let mut map = Map::new();
+    map.insert("key".to_string(), json!(did));
+    map.insert("revoked_at".to_string(), json!(revoked_at));
+    for (k, v) in extra_fields {
+        map.insert((*k).to_string(), v.clone());
+    }
+    let message = canonical_bytes(&Value::Object(map.clone())).expect("canonical bytes");
+    let sig = key.sign(&message);
+    map.insert(
+        "sig".to_string(),
+        json!({
+            "alg": "ed25519",
+            "value": URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+        }),
+    );
+    Value::Object(map)
+}
+
+#[test]
+fn exact_zero_residual_unlearning_across_sixteen_vaults() {
+    let dim = 16;
+    let rank = 2;
+    let revoked_id = 7_u64;
+    let x: Vec<f32> = (0..dim).map(|i| (i as f32 + 1.0) * 0.125).collect();
+
+    let mut clean_ledger = StiefelVaultLedger::new();
+    let mut dirty_ledger = StiefelVaultLedger::new();
+
+    for id in 1..=16_u64 {
+        let v_dirty = make_vault(id, dim, rank, 0.75 + 0.05 * id as f64);
+        dirty_ledger.push(v_dirty).expect("push dirty");
+        if id != revoked_id {
+            let v_clean = make_vault(id, dim, rank, 0.75 + 0.05 * id as f64);
+            clean_ledger.push(v_clean).expect("push clean");
+        }
+    }
+
+    assert_eq!(dirty_ledger.active_count(), 16);
+    assert!(dirty_ledger.contains(revoked_id));
+
+    let mut out_before = vec![0.25_f32; dim];
+    dirty_ledger
+        .apply_delta_f32(LAYER_NAME, &x, &mut out_before)
+        .expect("apply before revoke");
+
+    // O(1) revoke and double-revoke check.
+    assert!(dirty_ledger.revoke(revoked_id));
+    assert!(!dirty_ledger.revoke(revoked_id));
+    assert!(!dirty_ledger.contains(revoked_id));
+    assert_eq!(dirty_ledger.active_count(), 15);
+
+    let mut out_after_revoke = vec![0.25_f32; dim];
+    dirty_ledger
+        .apply_delta_f32(LAYER_NAME, &x, &mut out_after_revoke)
+        .expect("apply after revoke");
+
+    let mut out_clean = vec![0.25_f32; dim];
+    clean_ledger
+        .apply_delta_f32(LAYER_NAME, &x, &mut out_clean)
+        .expect("apply clean");
+
+    // Output changed when the vault was revoked.
+    assert_ne!(out_before, out_after_revoke);
+
+    // Exact (0, 0) zero-residual: bit-identical to clean ledger that never ingested vault 7.
+    let before_bits: Vec<u32> = out_after_revoke.iter().map(|v| v.to_bits()).collect();
+    let clean_bits: Vec<u32> = out_clean.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(before_bits, clean_bits);
+}
+
+#[test]
+fn ns3s_v2_roundtrip_preserves_vault_ids_for_post_reload_revoke() {
+    let dim = 12;
+    let rank = 2;
+    let mut ledger = StiefelVaultLedger::new();
+    for id in [10_u64, 22, 35, 48] {
+        ledger
+            .push(make_vault(id, dim, rank, 1.0))
+            .expect("push vault");
+    }
+
+    let encoded = ledger.encode_ns3s_v2().expect("encode v2");
+    assert_eq!(&encoded[..8], NS3S_MAGIC_V2);
+
+    let mut reloaded = StiefelVaultLedger::decode_ns3s(&encoded).expect("decode v2");
+    assert_eq!(reloaded.active_count(), 4);
+    for id in [10_u64, 22, 35, 48] {
+        assert!(reloaded.contains(id));
+    }
+
+    // Revoke vault 22 after reload and verify bit-identical output to ledger without vault 22.
+    assert!(reloaded.revoke(22));
+    assert!(!reloaded.revoke(22));
+    assert_eq!(reloaded.active_count(), 3);
+
+    let mut reference = StiefelVaultLedger::new();
+    for id in [10_u64, 35, 48] {
+        reference
+            .push(make_vault(id, dim, rank, 1.0))
+            .expect("push ref");
+    }
+
+    let x: Vec<f32> = (0..dim).map(|i| (i as f32 - 4.0) * 0.25).collect();
+    let mut out_reloaded = vec![0.0_f32; dim];
+    let mut out_reference = vec![0.0_f32; dim];
+    reloaded
+        .apply_delta_f32(LAYER_NAME, &x, &mut out_reloaded)
+        .expect("apply reloaded");
+    reference
+        .apply_delta_f32(LAYER_NAME, &x, &mut out_reference)
+        .expect("apply reference");
+
+    assert_eq!(
+        out_reloaded.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        out_reference.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn ns3s_v1_compatibility_decoding_and_inference() {
+    let v1 = encode_v1_single_layer(&V1LayerSpec {
+        n_vaults: 3,
+        layer_name: "blk1.mlp_down",
+        d_out: 3,
+        d_in: 4,
+        rank: 2,
+        s_fp32: &[0.5, 0.25],
+        u_scales: &[0.1, 0.2],
+        v_scales: &[0.3, 0.4],
+        u_i8: &[10, -20, 30, -5, 15, 25],
+        v_i8: &[1, 2, 3, 4, -2, 0, 2, 1],
+    });
+
+    let mut ledger = StiefelVaultLedger::decode_ns3s(&v1).expect("decode v1");
+    assert_eq!(ledger.active_count(), 1);
+    assert!(ledger.contains(0));
+
+    let x = [1.0_f32, 0.5, -1.0, 2.0];
+    let mut out = [0.0_f32; 3];
+    ledger
+        .apply_delta_f32("blk1.mlp_down", &x, &mut out)
+        .expect("apply v1");
+
+    // k=0: dot = 1*1 + 0.5*2 + (-1)*3 + 2*4 = 7.0; coeff = 7.0 * 0.3 * 0.5 * 0.1 = 0.105
+    // k=1: dot = 1*(-2) + 0.5*0 + (-1)*2 + 2*1 = -2.0; coeff = -2.0 * 0.4 * 0.25 * 0.2 = -0.04
+    let expected = [
+        0.105_f32 * 10.0 + (-0.04_f32) * (-5.0),
+        0.105_f32 * (-20.0) + (-0.04_f32) * 15.0,
+        0.105_f32 * 30.0 + (-0.04_f32) * 25.0,
+    ];
+    for (got, exp) in out.iter().zip(expected.iter()) {
+        assert!((got - exp).abs() < 1e-6);
+    }
+
+    assert!(ledger.revoke(0));
+    assert_eq!(ledger.active_count(), 0);
+}
+
+#[test]
+fn fail_closed_malformed_headers_and_dimensions() {
+    // 1. Bad magic
+    assert_eq!(
+        StiefelVaultLedger::decode_ns3s(b"BADMAGIC\x00\x00\x00\x00").expect_err("bad magic"),
+        StiefelError::InvalidMagic
+    );
+
+    // 2. Truncated input
+    let valid = {
+        let mut l = StiefelVaultLedger::new();
+        l.push(make_vault(1, 4, 1, 1.0)).unwrap();
+        l.encode_ns3s_v2().unwrap()
+    };
+    assert_eq!(
+        StiefelVaultLedger::decode_ns3s(&valid[..15]).expect_err("truncated header"),
+        StiefelError::UnexpectedEof
+    );
+    assert_eq!(
+        StiefelVaultLedger::decode_ns3s(&valid[..valid.len() - 1]).expect_err("truncated payload"),
+        StiefelError::UnexpectedEof
+    );
+
+    // 3. Overflowing u32 dimensions (u32::MAX x u32::MAX x u32::MAX)
+    let mut overflow_v2 = Vec::new();
+    overflow_v2.extend_from_slice(NS3S_MAGIC_V2);
+    overflow_v2.extend_from_slice(&1_u32.to_le_bytes()); // n_records = 1
+    overflow_v2.extend_from_slice(&1_u64.to_le_bytes()); // vault_id
+    overflow_v2.extend_from_slice(&1_u32.to_le_bytes()); // name_len = 1
+    overflow_v2.push(b'a');
+    overflow_v2.extend_from_slice(&u32::MAX.to_le_bytes()); // d_out
+    overflow_v2.extend_from_slice(&u32::MAX.to_le_bytes()); // d_in
+    overflow_v2.extend_from_slice(&u32::MAX.to_le_bytes()); // rank
+    overflow_v2.extend_from_slice(&1.0_f32.to_le_bytes()); // balanced_gain
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&overflow_v2),
+        Err(StiefelError::DimensionOverflow(_))
+    ));
+
+    // 4. Vault exceeds MAX_VAULT_BYTES (e.g. rank=2048, d_out=4096, d_in=4096 => >16 MiB)
+    let mut oversized_vault = Vec::new();
+    oversized_vault.extend_from_slice(NS3S_MAGIC_V2);
+    oversized_vault.extend_from_slice(&1_u32.to_le_bytes());
+    oversized_vault.extend_from_slice(&1_u64.to_le_bytes());
+    oversized_vault.extend_from_slice(&1_u32.to_le_bytes());
+    oversized_vault.push(b'a');
+    oversized_vault.extend_from_slice(&4096_u32.to_le_bytes());
+    oversized_vault.extend_from_slice(&4096_u32.to_le_bytes());
+    oversized_vault.extend_from_slice(&2048_u32.to_le_bytes());
+    oversized_vault.extend_from_slice(&1.0_f32.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&oversized_vault),
+        Err(StiefelError::VaultTooLarge {
+            max,
+            ..
+        }) if max == MAX_VAULT_BYTES
+    ));
+
+    // 5. Sidecar exceeds MAX_SIDECAR_BYTES
+    let oversized_sidecar = vec![0u8; MAX_SIDECAR_BYTES + 1];
+    assert_eq!(
+        StiefelVaultLedger::decode_ns3s(&oversized_sidecar).expect_err("oversized sidecar"),
+        StiefelError::SidecarTooLarge {
+            size: MAX_SIDECAR_BYTES + 1,
+            max: MAX_SIDECAR_BYTES
+        }
+    );
+
+    // 6. NaN / Inf scales in v1 and v2
+    let nan_v1 = encode_v1_single_layer(&V1LayerSpec {
+        n_vaults: 1,
+        layer_name: "layer",
+        d_out: 2,
+        d_in: 2,
+        rank: 1,
+        s_fp32: &[f32::NAN],
+        u_scales: &[1.0],
+        v_scales: &[1.0],
+        u_i8: &[1, 2],
+        v_i8: &[3, 4],
+    });
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&nan_v1),
+        Err(StiefelError::NonFiniteScale { field: "s_fp32", index: 0 })
+    ));
+
+    let mut inf_v2 = valid.clone();
+    // balanced_gain sits right after magic(8) + n_records(4) + vault_id(8) + name_len(4) + name + d_out(4) + d_in(4) + rank(4)
+    let name_len = u32::from_le_bytes(inf_v2[20..24].try_into().unwrap()) as usize;
+    let bg_offset = 24 + name_len + 12;
+    inf_v2[bg_offset..bg_offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&inf_v2),
+        Err(StiefelError::NonFiniteScale { field: "balanced_gain", index: 0 })
+    ));
+
+    // 7. Inference dimension mismatch fails closed without mutating `out`
+    let ledger = StiefelVaultLedger::decode_ns3s(&valid).unwrap();
+    let mut out = [99.0_f32; 4];
+    let err = ledger
+        .apply_delta_f32(LAYER_NAME, &[1.0_f32; 3], &mut out)
+        .expect_err("dim mismatch");
+    assert!(matches!(err, StiefelError::DimensionMismatch { .. }));
+    assert_eq!(out, [99.0_f32; 4]);
+}
+
+#[test]
+fn cpr_revocation_statement_json_bridge() {
+    let dim = 8;
+    let rank = 2;
+    let mut ledger = StiefelVaultLedger::new();
+    for id in 1..=5_u64 {
+        ledger
+            .push(make_vault(id, dim, rank, 1.0))
+            .expect("push vault");
+    }
+
+    let key = SigningKey::from_bytes(&deterministic_seed("stiefel-revoker"));
+    let stmt_single = sign_cpr_revocation(
+        &key,
+        "2026-12-27T19:00:00Z",
+        &[("vault_id", json!(2)), ("reason", json!("law7_unlearn"))],
+    );
+    let stmt_multi = sign_cpr_revocation(
+        &key,
+        "2026-12-27T19:05:00Z",
+        &[("stiefel_vault_ids", json!([4, 99]))],
+    );
+
+    let revoked = apply_revocation_statements(&mut ledger, &[stmt_single, stmt_multi])
+        .expect("apply signed statements");
+    assert_eq!(revoked, 2);
+    assert!(!ledger.contains(2));
+    assert!(!ledger.contains(4));
+    assert!(ledger.contains(1));
+    assert!(ledger.contains(3));
+    assert!(ledger.contains(5));
+    assert_eq!(ledger.active_count(), 3);
+
+    // Forged / tampered signature must fail closed without revoking vault 1.
+    let mut tampered = sign_cpr_revocation(
+        &key,
+        "2026-12-27T19:10:00Z",
+        &[("vault_id", json!(3))],
+    );
+    tampered["vault_id"] = json!(1);
+    let err = apply_revocation_statements(&mut ledger, &[tampered])
+        .expect_err("tampered statement must fail closed");
+    assert!(matches!(err, StiefelError::InvalidRevocationStatement(_)));
+    assert!(ledger.contains(1));
+    assert!(ledger.contains(3));
+}
