@@ -140,3 +140,18 @@ export {
   DeterministicMockMlDsa87Provider,
 } from "./mldsa87.js";
 export type { MlDsa87Provider, CoSigEntry, CoSignSummary } from "./mldsa87.js";
+export {
+  NS3S_MAGIC_V1,
+  NS3S_MAGIC_V2,
+  NS3S_MAGIC_V3,
+  MAX_VAULT_BYTES,
+  MAX_SIDECAR_BYTES,
+  MAX_LAYER_NAME_BYTES,
+  MIN_V2_RECORD_BYTES,
+  Ns3sError,
+  tombstoneLedgerDigest,
+  parseNs3sV3,
+  verifyStateCommitmentErasure,
+  verifyNs3sV3,
+} from "./ns3s.js";
+export type { Ns3sVaultHeader, Ns3sV3Summary, Ns3sVerifyOptions } from "./ns3s.js";
