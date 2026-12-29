@@ -121,7 +121,6 @@ export {
   saltedMerkleLeafHash,
   buildSaltedMerkleTree,
   verifySaltedMerkleProof,
-  tombstoneLedgerDigest,
 } from "./disclose.js";
 export type { ErasureDisposition, SaltedMerkleProof } from "./disclose.js";
 export {

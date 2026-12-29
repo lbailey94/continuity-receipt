@@ -150,12 +150,26 @@ function checkedPayloadBytes(dOut: number, dIn: number, rank: number): bigint {
  * `sha256:` over canonical JSON `{"erasure_count":<n>,"revoked_vault_ids":[...]}`.
  */
 export async function tombstoneLedgerDigest(
-  revokedVaultIds: readonly bigint[],
+  revokedVaultIds: readonly (bigint | number)[],
 ): Promise<string> {
+  if (!Array.isArray(revokedVaultIds)) {
+    throw new Ns3sError("invalid_revoked_id", "revoked_vault_ids must be an array");
+  }
   const parts: string[] = [];
   let prev: bigint | null = null;
-  for (const id of revokedVaultIds) {
-    if (typeof id !== "bigint" || id < 0n || id > U64_MAX) {
+  for (const rawId of revokedVaultIds) {
+    let id: bigint;
+    if (typeof rawId === "bigint") {
+      id = rawId;
+    } else if (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId >= 0) {
+      id = BigInt(rawId);
+    } else {
+      throw new Ns3sError(
+        "invalid_revoked_id",
+        "revoked_vault_id must be a u64 bigint or non-negative safe integer",
+      );
+    }
+    if (id < 0n || id > U64_MAX) {
       throw new Ns3sError("invalid_revoked_id", "revoked_vault_id must be a u64 bigint");
     }
     if (prev !== null && id <= prev) {
