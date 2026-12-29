@@ -2313,7 +2313,7 @@ fn collect_backed_refs(
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut sig_refs = BTreeSet::new();
     let mut anchor_refs = BTreeSet::new();
-    let mut by_id_digest: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut by_id_digest: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     for (index, receipt_val) in receipts.iter().enumerate() {
         let digest_opt = receipt_digests.get(index).and_then(|d| d.as_deref());
         if let Some(rid) = receipt_val
@@ -2321,9 +2321,7 @@ fn collect_backed_refs(
             .and_then(|o| o.get("receipt_id"))
             .and_then(Value::as_str)
         {
-            if let Some(digest) = digest_opt {
-                by_id_digest.insert(rid, digest);
-            }
+            by_id_digest.insert(rid, digest_opt);
         }
         if sig_verified.get(index).copied().unwrap_or(false) {
             if let Some(digest) = digest_opt {
@@ -2339,7 +2337,7 @@ fn collect_backed_refs(
             let Some(target_id) = anchor_obj.get("target").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(digest) = by_id_digest.get(target_id).copied() else {
+            let Some(digest) = by_id_digest.get(target_id).copied().flatten() else {
                 continue;
             };
             let hash_matches = anchor_obj
@@ -3271,5 +3269,28 @@ mod timestamp_tests {
         ] {
             assert!(!validate_timestamp(Some(&value)));
         }
+    }
+
+    #[test]
+    fn is_backed_ref_rejects_self_backing_unless_anchored() {
+        use super::is_backed_ref;
+        use std::collections::BTreeSet;
+
+        let r0 = format!("sha256:{}", "1".repeat(64));
+        let r3 = format!("sha256:{}", "3".repeat(64));
+        let sig_refs: BTreeSet<String> = [r0.clone(), r3.clone()].into_iter().collect();
+        let empty_anchors: BTreeSet<String> = BTreeSet::new();
+        let r3_anchored: BTreeSet<String> = [r3.clone()].into_iter().collect();
+
+        // Missing or empty proof_ref is never backed.
+        assert!(!is_backed_ref(None, Some(&r3), &sig_refs, &empty_anchors));
+        assert!(!is_backed_ref(Some(""), Some(&r3), &sig_refs, &empty_anchors));
+        // Self-backing is refused unless backed by an anchors[] entry.
+        assert!(!is_backed_ref(Some(&r3), Some(&r3), &sig_refs, &empty_anchors));
+        assert!(is_backed_ref(Some(&r3), Some(&r3), &sig_refs, &r3_anchored));
+        // Distinct sig-verified receipt digest is accepted.
+        assert!(is_backed_ref(Some(&r0), Some(&r3), &sig_refs, &empty_anchors));
+        // Bundle-level (self_digest = None) accepts any sig-verified receipt digest.
+        assert!(is_backed_ref(Some(&r0), None, &sig_refs, &empty_anchors));
     }
 }

@@ -606,6 +606,12 @@ impl StiefelVaultLedger {
             total_bytes = total_bytes
                 .checked_add(revoked_bytes)
                 .ok_or(StiefelError::DimensionOverflow("total sidecar bytes"))?;
+            if total_bytes > MAX_SIDECAR_BYTES {
+                return Err(StiefelError::SidecarTooLarge {
+                    size: total_bytes,
+                    max: MAX_SIDECAR_BYTES,
+                });
+            }
         }
         for vault in &active_vaults {
             vault.validate()?;
@@ -828,11 +834,13 @@ impl StiefelVaultLedger {
         }
         let n_records = cursor.read_u32_le()? as usize;
         let n_revoked = cursor.read_u32_le()? as usize;
-        let mut ledger = Self::decode_v2_records(&mut cursor, n_records)?;
-
         let revoked_bytes = n_revoked
             .checked_mul(8)
             .ok_or(StiefelError::DimensionOverflow("n_revoked * 8"))?;
+        if revoked_bytes > cursor.remaining() {
+            return Err(StiefelError::UnexpectedEof);
+        }
+        let mut ledger = Self::decode_v2_records(&mut cursor, n_records)?;
         if revoked_bytes > cursor.remaining() {
             return Err(StiefelError::UnexpectedEof);
         }

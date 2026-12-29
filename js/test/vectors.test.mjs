@@ -85,3 +85,67 @@ test("truthful observability 27a-27d semantics match Python and Rust", async () 
   assert.deepEqual(res27b.codes(), ["unbacked_verification_claim"]);
   assert.deepEqual(res27b.summary.unobservable_claims, ["kernel_syscall_trace"]);
 });
+
+test("backed_refs duplicate receipt_id, anchored proof_ref, and 0.7 refusal match Python and Rust", async () => {
+  const base = parseStrictJson(
+    await readFile(path.join(vectorsDir, "27c_cross_layer_declared_only.json")),
+  );
+  delete base.cross_layer_anchors;
+  const r0Digest = base.receipts[1].prev;
+  const r0Id = base.receipts[0].receipt_id;
+
+  // 0.7 remains schema-only and is not yet in SUPPORTED_SPECS.
+  const v07 = structuredClone(base);
+  v07.spec = "continuity-receipt/0.7";
+  const res07 = await verifyBundle(v07);
+  assert.equal(res07.verdict, "UNTRUSTED");
+  assert.ok(res07.codes().includes("version_unsupported"));
+
+  // Receipt-level cross_layer_anchors proof_attached backed by distinct sig-verified r0 vs unbacked.
+  const claOk = structuredClone(base);
+  claOk.receipts[3].body.cross_layer_anchors = [
+    {
+      layer: "scitt",
+      anchor_type: "cose_vdp",
+      reference: r0Digest,
+      binding_mode: "proof_attached",
+      proof_ref: r0Digest,
+    },
+  ];
+  const resClaOk = await verifyBundle(claOk);
+  assert.ok(!resClaOk.codes().includes("unbacked_verification_claim"));
+
+  const claBad = structuredClone(claOk);
+  claBad.receipts[3].body.cross_layer_anchors[0].proof_ref = `sha256:${"9".repeat(64)}`;
+  const resClaBad = await verifyBundle(claBad);
+  assert.ok(resClaBad.codes().includes("unbacked_verification_claim"));
+
+  // Tamper r0 signature so r0 is excluded from sigRefs while keeping r0's unsigned digest.
+  const unanchored = structuredClone(base);
+  unanchored.receipts[0].sig.value = "A".repeat(86);
+  unanchored.receipts[3].body.negative_scope = {
+    claims: [{ item: "egress_isolated", status: "verified", proof_ref: r0Digest }],
+  };
+  const resUnanchored = await verifyBundle(unanchored);
+  assert.ok(resUnanchored.codes().includes("bad_signature"));
+  assert.ok(resUnanchored.codes().includes("unbacked_verification_claim"));
+
+  // Adding a valid anchors[] entry for r0 backs proof_ref via anchorRefs independently of sigRefs.
+  const anchored = structuredClone(unanchored);
+  anchored.anchors = [
+    { target: r0Id, hash: r0Digest, anchor: { type: "opentimestamps", proof: "demo" } },
+  ];
+  const resAnchored = await verifyBundle(anchored);
+  assert.ok(resAnchored.codes().includes("bad_signature"));
+  assert.ok(!resAnchored.codes().includes("unbacked_verification_claim"));
+
+  // Duplicate receipt_id whose later entry is malformed/undigestible clears the last-wins anchor target.
+  const dupMalformed = structuredClone(anchored);
+  dupMalformed.receipts.push({
+    spec: "continuity-receipt/0.6",
+    receipt_id: r0Id,
+    type: "unknown.malformed",
+  });
+  const resDup = await verifyBundle(dupMalformed);
+  assert.ok(resDup.codes().includes("unbacked_verification_claim"));
+});

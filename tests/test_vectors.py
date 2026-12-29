@@ -205,6 +205,48 @@ class TestTruthfulObservability(unittest.TestCase):
         self._resign(bundle)
         self.assertEqual(verify_bundle(bundle).verdict, "TRUSTED")
 
+    def test_backed_refs_duplicate_receipt_id_anchored_and_07_refused(self):
+        import copy
+
+        base = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        base.pop("cross_layer_anchors", None)
+        r0_digest = base["receipts"][1]["prev"]
+        r0_id = base["receipts"][0]["receipt_id"]
+
+        # 0.7 remains schema-only and is not activated in SUPPORTED_SPECS.
+        v07 = copy.deepcopy(base)
+        v07["spec"] = "continuity-receipt/0.7"
+        res_07 = verify_bundle(v07)
+        self.assertEqual(res_07.verdict, "UNTRUSTED")
+        self.assertIn("version_unsupported", res_07.codes())
+
+        # Tamper r0 signature so r0 is excluded from sig_refs while keeping r0's unsigned digest.
+        unanchored = copy.deepcopy(base)
+        unanchored["receipts"][0]["sig"]["value"] = "A" * 86
+        unanchored["receipts"][3]["body"]["negative_scope"] = {
+            "claims": [{"item": "egress_isolated", "status": "verified", "proof_ref": r0_digest}]
+        }
+        res_unanchored = verify_bundle(unanchored)
+        self.assertIn("bad_signature", res_unanchored.codes())
+        self.assertIn("unbacked_verification_claim", res_unanchored.codes())
+
+        # Adding a valid anchors[] entry for r0 backs proof_ref via anchor_refs.
+        anchored = copy.deepcopy(unanchored)
+        anchored["anchors"] = [
+            {"target": r0_id, "hash": r0_digest, "anchor": {"type": "opentimestamps", "proof": "demo"}}
+        ]
+        res_anchored = verify_bundle(anchored)
+        self.assertIn("bad_signature", res_anchored.codes())
+        self.assertNotIn("unbacked_verification_claim", res_anchored.codes())
+
+        # Appending a malformed duplicate receipt with the same receipt_id clears the last-wins anchor target.
+        dup_malformed = copy.deepcopy(anchored)
+        dup_malformed["receipts"].append(
+            {"spec": "continuity-receipt/0.6", "receipt_id": r0_id, "type": "unknown.malformed"}
+        )
+        res_dup = verify_bundle(dup_malformed)
+        self.assertIn("unbacked_verification_claim", res_dup.codes())
+
 
 class TestPrimitives(unittest.TestCase):
     def test_raw_json_rejects_duplicate_members_and_cli_inputs(self):

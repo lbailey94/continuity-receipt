@@ -21,11 +21,11 @@ fn orthonormal_pair(dim: usize, rank: usize, seed_offset: usize) -> (Vec<Vec<f64
     for r in 0..rank {
         let mut u = vec![0.0_f64; dim];
         let mut v = vec![0.0_f64; dim];
-        let i0 = (seed_offset * rank + r) % dim;
+        let i0 = seed_offset.wrapping_mul(rank).wrapping_add(r) % dim;
         let i1 = (i0 + 1) % dim;
         let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
         u[i0] = inv_sqrt2;
-        u[i1] = if (r + seed_offset).is_multiple_of(2) {
+        u[i1] = if r.wrapping_add(seed_offset).is_multiple_of(2) {
             inv_sqrt2
         } else {
             -inv_sqrt2
@@ -551,5 +551,98 @@ fn ns3s_v3_persists_tombstones_and_fails_closed_on_corrupt_revoked_list() {
     assert!(matches!(
         StiefelVaultLedger::decode_ns3s_v3(&trailing),
         Err(StiefelError::TrailingBytes(1))
+    ));
+}
+
+#[test]
+fn ns3s_v3_edge_cases_empty_zero_revoked_extreme_ids_and_overflow() {
+    let dim = 8;
+    let rank = 2;
+
+    // 1. Completely empty ledger (0 active, 0 revoked) -> 16-byte v3 header round-trip.
+    let empty = StiefelVaultLedger::new();
+    let empty_bytes = empty.encode_ns3s_v3().expect("encode empty v3");
+    assert_eq!(empty_bytes.len(), 16);
+    assert_eq!(&empty_bytes[..8], NS3S_MAGIC_V3);
+    let dec_empty = StiefelVaultLedger::decode_ns3s(&empty_bytes).expect("decode empty v3");
+    assert_eq!(dec_empty.active_count(), 0);
+    assert_eq!(dec_empty.revoked_count(), 0);
+    assert_eq!(dec_empty.tombstone_ledger_digest(), empty.tombstone_ledger_digest());
+
+    // 2. Active vaults with 0 revoked IDs -> round-trip cleanly.
+    let mut active_only = StiefelVaultLedger::new();
+    active_only.push(make_vault(42, dim, rank, 1.0)).expect("push");
+    let active_bytes = active_only.encode_ns3s_v3().expect("encode active-only v3");
+    let dec_active = StiefelVaultLedger::decode_ns3s(&active_bytes).expect("decode active-only v3");
+    assert_eq!(dec_active.active_count(), 1);
+    assert!(dec_active.contains(42));
+    assert_eq!(dec_active.revoked_count(), 0);
+
+    // 3. Empty active ledger with revoked IDs including 0 and u64::MAX -> round-trip + Law 7 binding.
+    let mut revoked_only = StiefelVaultLedger::new();
+    revoked_only.push(make_vault(u64::MAX, dim, rank, 1.0)).expect("push max");
+    revoked_only.push(make_vault(0, dim, rank, 1.0)).expect("push zero");
+    assert!(revoked_only.revoke(u64::MAX));
+    assert!(revoked_only.revoke(0));
+    assert_eq!(revoked_only.active_count(), 0);
+    let revoked_bytes = revoked_only.encode_ns3s_v3().expect("encode revoked-only v3");
+    assert_eq!(revoked_bytes.len(), 16 + 16);
+    let mut dec_revoked = StiefelVaultLedger::decode_ns3s(&revoked_bytes).expect("decode revoked-only v3");
+    assert_eq!(dec_revoked.active_count(), 0);
+    assert_eq!(dec_revoked.revoked_vault_ids(), vec![0, u64::MAX]);
+    assert_eq!(
+        dec_revoked.tombstone_ledger_digest(),
+        revoked_only.tombstone_ledger_digest()
+    );
+    let commitment = json!({
+        "erasure_count": 2,
+        "erased_ids_digest": revoked_only.tombstone_ledger_digest(),
+    });
+    assert!(dec_revoked.verify_state_commitment_erasure(&commitment).is_ok());
+    assert!(matches!(
+        dec_revoked.push(make_vault(0, dim, rank, 1.0)),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+    assert!(matches!(
+        dec_revoked.push(make_vault(u64::MAX, dim, rank, 1.0)),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+
+    // 4. Huge n_revoked (u32::MAX) with n_records=0 and n_records=1 -> fails closed without OOM.
+    let mut huge_revoked = Vec::new();
+    huge_revoked.extend_from_slice(NS3S_MAGIC_V3);
+    huge_revoked.extend_from_slice(&0_u32.to_le_bytes());
+    huge_revoked.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&huge_revoked),
+        Err(StiefelError::UnexpectedEof | StiefelError::DimensionOverflow(_))
+    ));
+
+    let mut huge_revoked_with_record = active_bytes.clone();
+    huge_revoked_with_record[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&huge_revoked_with_record),
+        Err(StiefelError::UnexpectedEof | StiefelError::DimensionOverflow(_))
+    ));
+
+    // 5. Magic dispatch & truncated v3 header checks.
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&empty_bytes[..12]),
+        Err(StiefelError::UnexpectedEof)
+    ));
+    let v2_bytes = active_only.encode_ns3s_v2().expect("encode v2");
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&v2_bytes),
+        Err(StiefelError::InvalidMagic)
+    ));
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v2(&active_bytes),
+        Err(StiefelError::InvalidMagic)
+    ));
+    let mut bad_v4 = empty_bytes.clone();
+    bad_v4[4] = 4;
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s(&bad_v4),
+        Err(StiefelError::InvalidMagic)
     ));
 }

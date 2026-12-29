@@ -1221,16 +1221,16 @@ function collectBackedRefs(
 ): { sigRefs: Set<string>; anchorRefs: Set<string> } {
   const sigRefs = new Set<string>();
   const anchorRefs = new Set<string>();
-  const byIdDigest = new Map<string, string>();
+  const byIdDigest = new Map<string, string | null>();
   for (let i = 0; i < receipts.length; i++) {
     const r = receipts[i];
     if (isPlainObject(r)) {
-      const digest = receiptDigests[i];
+      const digest = receiptDigests[i] ?? null;
       const rid = r["receipt_id"];
-      if (typeof rid === "string" && digest !== null && digest !== undefined) {
+      if (typeof rid === "string") {
         byIdDigest.set(rid, digest);
       }
-      if (digest !== null && digest !== undefined && sigVerified[i]) {
+      if (digest !== null && sigVerified[i]) {
         sigRefs.add(digest);
       }
     }
@@ -1240,7 +1240,7 @@ function collectBackedRefs(
     for (const anchor of anchors) {
       if (!isPlainObject(anchor)) continue;
       const targetKey = anchor["target"];
-      const digest = typeof targetKey === "string" ? byIdDigest.get(targetKey) : undefined;
+      const digest = typeof targetKey === "string" ? byIdDigest.get(targetKey) : null;
       if (!digest) continue;
       const meta = anchor["anchor"];
       if (

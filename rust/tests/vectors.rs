@@ -286,3 +286,79 @@ fn truthful_observability_semantics_match_python() {
         Some(&serde_json::json!(["kernel_syscall_trace"]))
     );
 }
+
+#[test]
+fn backed_refs_duplicate_receipt_id_anchored_and_07_refused() {
+    let vectors = repo_root().join("vectors");
+    let mut base = read_json(&vectors.join("27c_cross_layer_declared_only.json"));
+    base.as_object_mut()
+        .unwrap()
+        .remove("cross_layer_anchors");
+    let r0_digest = base["receipts"][1]["prev"]
+        .as_str()
+        .expect("r0 digest")
+        .to_string();
+    let r0_id = base["receipts"][0]["receipt_id"]
+        .as_str()
+        .expect("r0 id")
+        .to_string();
+
+    // 0.7 remains schema-only and is not yet in SUPPORTED_SPECS.
+    let mut v07 = base.clone();
+    v07["spec"] = serde_json::json!("continuity-receipt/0.7");
+    let res_07 = verify_bundle(&v07, false);
+    assert_eq!(res_07.verdict(), "UNTRUSTED");
+    assert!(res_07.codes().contains(&"version_unsupported"));
+
+    // Receipt-level cross_layer_anchors proof_attached backed by distinct sig-verified r0 vs unbacked.
+    let mut cla_ok = base.clone();
+    cla_ok["receipts"][3]["body"]["cross_layer_anchors"] = serde_json::json!([{
+        "layer": "scitt",
+        "anchor_type": "cose_vdp",
+        "reference": r0_digest,
+        "binding_mode": "proof_attached",
+        "proof_ref": r0_digest,
+    }]);
+    let res_cla_ok = verify_bundle(&cla_ok, false);
+    assert!(!res_cla_ok.codes().contains(&"unbacked_verification_claim"));
+
+    let mut cla_bad = cla_ok.clone();
+    cla_bad["receipts"][3]["body"]["cross_layer_anchors"][0]["proof_ref"] =
+        serde_json::json!(format!("sha256:{}", "9".repeat(64)));
+    let res_cla_bad = verify_bundle(&cla_bad, false);
+    assert!(res_cla_bad.codes().contains(&"unbacked_verification_claim"));
+
+    // Break r0 signature so r0 is excluded from sig_refs while preserving r0's unsigned digest.
+    let mut unanchored = base.clone();
+    unanchored["receipts"][0]["sig"]["value"] = serde_json::json!("A".repeat(86));
+    unanchored["receipts"][3]["body"]["negative_scope"] = serde_json::json!({
+        "claims": [{"item": "egress_isolated", "status": "verified", "proof_ref": r0_digest}]
+    });
+    let res_unanchored = verify_bundle(&unanchored, false);
+    assert!(res_unanchored.codes().contains(&"bad_signature"));
+    assert!(res_unanchored.codes().contains(&"unbacked_verification_claim"));
+
+    // Anchoring r0 in anchors[] backs proof_ref via anchor_refs independently of sig_refs.
+    let mut anchored = unanchored.clone();
+    anchored["anchors"] = serde_json::json!([{
+        "target": r0_id,
+        "hash": r0_digest,
+        "anchor": {"type": "opentimestamps", "proof": "demo"},
+    }]);
+    let res_anchored = verify_bundle(&anchored, false);
+    assert!(res_anchored.codes().contains(&"bad_signature"));
+    assert!(!res_anchored.codes().contains(&"unbacked_verification_claim"));
+
+    // Duplicate receipt_id whose later entry is malformed/undigestible clears the last-wins anchor target.
+    let mut dup_malformed = anchored.clone();
+    dup_malformed["receipts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "spec": "continuity-receipt/0.6",
+            "receipt_id": r0_id,
+            "type": "unknown.malformed",
+        }));
+    let res_dup = verify_bundle(&dup_malformed, false);
+    assert!(res_dup.codes().contains(&"unbacked_verification_claim"));
+}
