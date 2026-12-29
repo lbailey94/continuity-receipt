@@ -232,3 +232,100 @@ fn did_derivation_matches_the_vector_issuer() {
         "did:key:z6MkwSG2hFkD41K85fvQFtNGCZXYFUwEZDqrzahZvWHt5hm1"
     );
 }
+
+#[test]
+fn track1d_vectors_28a_28b_28c_enforce_four_state_and_w3c_r8() {
+    use continuity_receipt::verify::verify_bundle;
+
+    let v28a = read_json("28a_salted_merkle_erased_tombstone.json");
+    let res_28a = verify_bundle(&v28a, false);
+    assert_eq!(res_28a.verdict(), "INSUFFICIENT_EVIDENCE");
+    assert!(res_28a.errors.is_empty());
+    assert_eq!(
+        res_28a.insufficient_reasons,
+        vec!["erased_content:receipts[4].body.spec_ref"]
+    );
+    assert_eq!(
+        res_28a.summary.get("erasure_status").and_then(Value::as_str),
+        Some("TOMBSTONED")
+    );
+
+    let v28b = read_json("28b_erasure_resurrection_replay.json");
+    let res_28b = verify_bundle(&v28b, false);
+    assert_eq!(res_28b.verdict(), "UNTRUSTED");
+    assert!(res_28b.codes().contains(&"erasure_resurrection"));
+
+    let v28c = read_json("28c_w3c_r8_retained_under_obligation.json");
+    let res_28c = verify_bundle(&v28c, false);
+    assert_eq!(res_28c.verdict(), "PROVISIONAL");
+    assert!(res_28c.errors.is_empty());
+    assert!(res_28c.insufficient_reasons.is_empty());
+    assert_eq!(
+        res_28c.provisional_reasons,
+        vec!["retained_under_obligation:receipts[4].body.spec_ref"]
+    );
+    assert_eq!(
+        res_28c.summary.get("retained_under_obligation"),
+        Some(&json!(["receipts[4].body.spec_ref"]))
+    );
+    assert!(res_28c.summary.get("erasure_status").is_none());
+}
+
+#[test]
+fn track1d_salted_merkle_and_ns3s_tombstone_adversarial_checks() {
+    use continuity_receipt::disclose::{merkle_redact, tombstone_ledger_digest};
+    use continuity_receipt::stiefel_ns3s::StiefelVaultLedger;
+    use continuity_receipt::verify::verify_bundle;
+
+    let mut ledger = StiefelVaultLedger::new();
+    let u = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    let vt = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    let v = continuity_receipt::stiefel_ns3s::StiefelInt8Vault::from_orthonormal_factors(
+        42,
+        "layer0",
+        2,
+        2,
+        &u,
+        &vt,
+        1.0,
+        1,
+    )
+    .expect("vault");
+    ledger.push(v).expect("push");
+    assert!(ledger.revoke(42));
+    assert_eq!(
+        tombstone_ledger_digest(&[42]).expect("digest"),
+        ledger.tombstone_ledger_digest()
+    );
+    assert!(tombstone_ledger_digest(&[42, 7]).is_err());
+
+    let mut v28a = read_json("28a_salted_merkle_erased_tombstone.json");
+    v28a["receipts"][1]["body"]["constraints"]["merkle_root"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let res_bad_merkle = verify_bundle(&v28a, false);
+    assert_eq!(res_bad_merkle.verdict(), "UNTRUSTED");
+    assert!(res_bad_merkle.codes().contains(&"merkle_commit_mismatch"));
+
+    let mut v28c = read_json("28c_w3c_r8_retained_under_obligation.json");
+    v28c["receipts"][4]["body"]["spec_ref"]["erased"] = json!(true);
+    let res_contra = verify_bundle(&v28c, false);
+    assert_eq!(res_contra.verdict(), "UNTRUSTED");
+    assert!(res_contra.codes().contains(&"claim_contradiction"));
+
+    // merkle_redact roundtrip
+    let base = read_json("02_happy_full.json");
+    let signer = gate_key();
+    let (redacted, _map) = merkle_redact(
+        &base,
+        &["receipts[3].body.spec_ref".to_string()],
+        None,
+        Some(&signer),
+        &[],
+        &["receipts[3].body.spec_ref".to_string()],
+        None,
+    )
+    .expect("merkle_redact");
+    assert_eq!(
+        redacted["receipts"][3]["body"]["spec_ref"]["erasure_disposition"],
+        json!("retained_under_obligation")
+    );
+}

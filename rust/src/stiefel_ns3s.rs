@@ -490,13 +490,8 @@ impl StiefelVaultLedger {
     /// over canonical JSON `{"erasure_count": <revoked_count>, "revoked_vault_ids": [...]}`.
     #[must_use]
     pub fn tombstone_ledger_digest(&self) -> String {
-        let payload = json!({
-            "erasure_count": self.revoked_count() as u64,
-            "revoked_vault_ids": self.revoked_vault_ids(),
-        });
-        let bytes = canonical_bytes(&payload)
-            .expect("integer/array tombstone ledger payload always canonicalizes");
-        sha256_prefixed(&bytes)
+        tombstone_ledger_digest_for_ids(&self.revoked_vault_ids())
+            .expect("BTreeSet-derived revoked_vault_ids are strictly sorted and unique")
     }
 
     /// Verify a CPR `state.commitment` receipt body against this ledger's Law 7
@@ -985,6 +980,29 @@ pub fn apply_revocation_statements(
         }
     }
     Ok(revoked_count)
+}
+
+/// Compute the deterministic `sha256:<64hex>` Law 7 NS3S v3 tombstone ledger digest
+/// over strictly sorted unique `revoked_vault_ids`.
+pub fn tombstone_ledger_digest_for_ids(revoked_ids: &[u64]) -> Result<String, StiefelError> {
+    let mut prev: Option<u64> = None;
+    for &vid in revoked_ids {
+        if let Some(p) = prev {
+            if vid <= p {
+                return Err(StiefelError::VaultInvariant(
+                    "revoked_vault_ids must be strictly sorted and unique",
+                ));
+            }
+        }
+        prev = Some(vid);
+    }
+    let payload = json!({
+        "erasure_count": revoked_ids.len() as u64,
+        "revoked_vault_ids": revoked_ids,
+    });
+    let bytes = canonical_bytes(&payload)
+        .map_err(|_| StiefelError::VaultInvariant("tombstone ledger payload canonicalization failed"))?;
+    Ok(sha256_prefixed(&bytes))
 }
 
 fn collect_vault_ids_from_map(

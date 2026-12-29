@@ -13,6 +13,7 @@ CLI:
 """
 import argparse
 import copy
+import hashlib
 import json
 import os
 import re
@@ -21,10 +22,12 @@ from pathlib import Path
 
 from . import records
 from .bundle import receipt_digest
-from .canon import commit_field
+from .canon import canonical_bytes, commit_field, sha256_prefixed
 from .verify import _required_field_for_path, verify_bundle
 
 _INDEX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]$")
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+ERASURE_DISPOSITIONS = ("erased", "retained_under_obligation")
 
 
 def _tokens(path: str) -> list:
@@ -117,6 +120,229 @@ def redact(bundle: dict, paths: list, salts: dict | None = None, signer=None):
         _set(redacted, path, {"redacted": True, "commit": commit_field(salt, value)})
         disclosure[path] = {"salt": salt, "value": value}
         modified.add(_receipt_index(path))
+    if modified:
+        if signer is None:
+            raise ValueError("redaction rewrites signed receipts; pass signer=(private_key, did)")
+        _resign_tail(redacted, min(modified), signer)
+    return redacted, disclosure
+
+
+def salted_merkle_leaf_hash(path: str, commit: str) -> bytes:
+    """RFC 6962 leaf hash binding field path and its salted commitment."""
+    if not isinstance(path, str) or not path or not isinstance(commit, str) or not _SHA256_RE.match(commit):
+        raise ValueError("invalid path or commit for salted merkle leaf")
+    payload = canonical_bytes({"commit": commit, "path": path})
+    return hashlib.sha256(b"\x00" + payload).digest()
+
+
+def _merkle_node_hash(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(b"\x01" + left + right).digest()
+
+
+def compute_salted_merkle_root_from_proof(
+    leaf_hash: bytes,
+    leaf_index: int,
+    tree_size: int,
+    merkle_path: list,
+) -> bytes:
+    """Recompute RFC 6962 Merkle root from a leaf hash and inclusion path."""
+    if isinstance(tree_size, bool) or not isinstance(tree_size, int) or tree_size < 1:
+        raise ValueError("tree_size must be >= 1")
+    if isinstance(leaf_index, bool) or not isinstance(leaf_index, int) or leaf_index < 0 or leaf_index >= tree_size:
+        raise ValueError("leaf_index out of range")
+    if not isinstance(merkle_path, list):
+        raise ValueError("merkle_path must be a list")
+
+    fn = leaf_index
+    sn = tree_size - 1
+    r = leaf_hash
+    for entry in merkle_path:
+        if sn == 0:
+            raise ValueError("merkle_path has extra elements")
+        if not isinstance(entry, str) or not _SHA256_RE.match(entry):
+            raise ValueError("malformed merkle_path element")
+        p = bytes.fromhex(entry[len("sha256:"):])
+        if (fn & 1) == 1 or fn == sn:
+            r = _merkle_node_hash(p, r)
+            while fn != 0 and (fn & 1) == 0:
+                fn >>= 1
+                sn >>= 1
+        else:
+            r = _merkle_node_hash(r, p)
+        fn >>= 1
+        sn >>= 1
+    if sn != 0:
+        raise ValueError("merkle_path is incomplete for tree_size")
+    return r
+
+
+def _build_merkle_proof_for_index(leaf_hashes: list[bytes], index: int) -> tuple[bytes, list[str]]:
+    """Build (root, inclusion_path) for leaf at `index` using RFC 6962 splitting."""
+    n = len(leaf_hashes)
+    if n == 0 or index < 0 or index >= n:
+        raise ValueError("invalid leaf index or empty tree")
+
+    def _rec(start: int, end: int, target: int) -> tuple[bytes, list[str]]:
+        size = end - start
+        if size == 1:
+            return leaf_hashes[start], []
+        # Largest power of 2 strictly less than size
+        k = 1 << ((size - 1).bit_length() - 1)
+        mid = start + k
+        if target < mid:
+            left_hash, path = _rec(start, mid, target)
+            right_hash, _ = _rec(mid, end, mid)
+            path.append("sha256:" + right_hash.hex())
+            return _merkle_node_hash(left_hash, right_hash), path
+        left_hash, _ = _rec(start, mid, start)
+        right_hash, path = _rec(mid, end, target)
+        path.append("sha256:" + left_hash.hex())
+        return _merkle_node_hash(left_hash, right_hash), path
+
+    return _rec(0, n, index)
+
+
+def build_salted_merkle_tree(leaves: list[tuple[str, str]]) -> tuple[str, dict[str, dict]]:
+    """Build a salted per-field Merkle tree over `(path, commit)` pairs sorted by `path`."""
+    if not leaves:
+        raise ValueError("cannot build salted merkle tree from empty leaves")
+    ordered = sorted(leaves, key=lambda item: item[0])
+    seen_paths: set[str] = set()
+    leaf_hashes: list[bytes] = []
+    for path, commit in ordered:
+        if path in seen_paths:
+            raise ValueError(f"duplicate path in merkle tree: {path}")
+        seen_paths.add(path)
+        leaf_hashes.append(salted_merkle_leaf_hash(path, commit))
+
+    tree_size = len(ordered)
+    root_bytes, _ = _build_merkle_proof_for_index(leaf_hashes, 0)
+    root_str = "sha256:" + root_bytes.hex()
+    proofs: dict[str, dict] = {}
+    for idx, (path, _) in enumerate(ordered):
+        r, path_hashes = _build_merkle_proof_for_index(leaf_hashes, idx)
+        if r != root_bytes:
+            raise AssertionError("merkle root mismatch during construction")
+        proofs[path] = {
+            "merkle_root": root_str,
+            "leaf_index": idx,
+            "tree_size": tree_size,
+            "merkle_path": path_hashes,
+        }
+    return root_str, proofs
+
+
+def verify_salted_merkle_proof(
+    path: str,
+    commit: str,
+    merkle_root: str,
+    leaf_index: int,
+    tree_size: int,
+    merkle_path: list,
+) -> bool:
+    """Return True iff the salted per-field Merkle inclusion proof verifies."""
+    if not isinstance(merkle_root, str) or not _SHA256_RE.match(merkle_root):
+        return False
+    try:
+        leaf_hash = salted_merkle_leaf_hash(path, commit)
+        computed = compute_salted_merkle_root_from_proof(leaf_hash, leaf_index, tree_size, merkle_path)
+    except ValueError:
+        return False
+    return ("sha256:" + computed.hex()) == merkle_root
+
+
+def tombstone_ledger_digest(revoked_vault_ids: list[int]) -> str:
+    """Compute Law 7 NS3S v3 tombstone ledger digest matching Rust `StiefelVaultLedger::tombstone_ledger_digest`."""
+    if not isinstance(revoked_vault_ids, list):
+        raise ValueError("revoked_vault_ids must be a list")
+    prev: int | None = None
+    for vid in revoked_vault_ids:
+        if isinstance(vid, bool) or not isinstance(vid, int) or vid < 0:
+            raise ValueError("revoked_vault_ids must contain non-negative integers")
+        if prev is not None and vid <= prev:
+            raise ValueError("revoked_vault_ids must be strictly sorted and unique")
+        prev = vid
+    payload = {
+        "erasure_count": len(revoked_vault_ids),
+        "revoked_vault_ids": revoked_vault_ids,
+    }
+    return sha256_prefixed(canonical_bytes(payload))
+
+
+def merkle_redact(
+    bundle: dict,
+    paths: list,
+    salts: dict | None = None,
+    signer=None,
+    erased_paths: set[str] | list[str] | None = None,
+    retained_paths: set[str] | list[str] | None = None,
+    tombstone_vault_ids: list[int] | None = None,
+):
+    """Redact optional fields with salted per-field Merkle commitments and optional NS3S v3 tombstones."""
+    erased_set = set(erased_paths or ())
+    retained_set = set(retained_paths or ())
+    if erased_set & retained_set:
+        raise ValueError("paths cannot be both erased and retained_under_obligation")
+
+    redacted = copy.deepcopy(bundle)
+    receipts = _receipts(redacted)
+    disclosure: dict[str, dict] = {}
+    leaves: list[tuple[str, str]] = []
+    modified: set[int] = set()
+
+    for path in paths:
+        if _required_field_for_path(path, receipts) is not None:
+            raise ValueError(f"required field cannot be redacted: {path}")
+        try:
+            value = _walk(redacted, path)
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(f"path not found: {path}") from exc
+        salt = (salts or {}).get(path) or os.urandom(16).hex()
+        commit = commit_field(salt, value)
+        leaves.append((path, commit))
+        if path not in erased_set:
+            disclosure[path] = {"salt": salt, "value": value}
+        modified.add(_receipt_index(path))
+
+    if leaves:
+        _, proofs = build_salted_merkle_tree(leaves)
+        tombstone_obj = None
+        if tombstone_vault_ids is not None:
+            tombstone_obj = {
+                "format": "ns3s/v3",
+                "erasure_count": len(tombstone_vault_ids),
+                "revoked_vault_ids": list(tombstone_vault_ids),
+                "ledger_digest": tombstone_ledger_digest(list(tombstone_vault_ids)),
+            }
+        erased_commits: list[str] = []
+        for path, commit in leaves:
+            node = {
+                "redacted": True,
+                "commit": commit,
+                **proofs[path],
+            }
+            if path in erased_set:
+                node["erased"] = True
+                node["erasure_disposition"] = "erased"
+                erased_commits.append(commit)
+                if tombstone_obj is not None:
+                    node["tombstone"] = copy.deepcopy(tombstone_obj)
+            elif path in retained_set:
+                node["erasure_disposition"] = "retained_under_obligation"
+            _set(redacted, path, node)
+
+        if erased_set or tombstone_obj is not None:
+            ns3s_block = {
+                "format": "ns3s/v3",
+                "erased_commits": erased_commits,
+                "erased_paths": sorted(erased_set),
+            }
+            if tombstone_obj is not None:
+                ns3s_block["erasure_count"] = tombstone_obj["erasure_count"]
+                ns3s_block["revoked_vault_ids"] = tombstone_obj["revoked_vault_ids"]
+                ns3s_block["ledger_digest"] = tombstone_obj["ledger_digest"]
+            redacted["ns3s_tombstones"] = ns3s_block
+
     if modified:
         if signer is None:
             raise ValueError("redaction rewrites signed receipts; pass signer=(private_key, did)")

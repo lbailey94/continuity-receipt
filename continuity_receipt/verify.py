@@ -377,7 +377,7 @@ def verify_bundle(
         _check_agreements(result, well_formed, digest_cache)
         _check_authority(result, well_formed, digest_cache)
         _check_assurance_authority_binding(result, bundle, well_formed)
-        _check_redactions(result, well_formed, disclosure_map or {})
+        _check_redactions(result, well_formed, disclosure_map or {}, bundle=bundle)
         _check_attestations(result, well_formed)
         _check_provenance(result, well_formed)
         _check_revocations(result, bundle, well_formed, external_revocations, eval_dt=eval_dt)
@@ -1074,16 +1074,174 @@ def _check_agreement_completeness(
                 break
 
 
-def _check_redactions(result: VerifyResult, receipts: list, disclosure_map: dict) -> None:
-    if not getattr(result, "_has_redactions", True):
+def _validate_ns3s_tombstone_obj(
+    result: VerifyResult, obj: dict, context: str, tombstone_ledger_digest_fn
+) -> tuple[set[str], set[str]]:
+    """Validate an NS3S v3 tombstone object; return (erased_commits, erased_paths)."""
+    erased_commits: set[str] = set()
+    erased_paths: set[str] = set()
+    fmt = obj.get("format")
+    if fmt is not None and fmt != "ns3s/v3":
+        _fatal(result, "malformed", f"{context}.format must be 'ns3s/v3'")
+        return erased_commits, erased_paths
+
+    revoked_ids = obj.get("revoked_vault_ids")
+    erasure_count = obj.get("erasure_count")
+    ledger_digest = obj.get("ledger_digest")
+
+    if erasure_count is not None and (isinstance(erasure_count, bool) or not isinstance(erasure_count, int) or erasure_count < 0):
+        _fatal(result, "tombstone_mismatch", f"{context}.erasure_count must be a non-negative integer")
+        return erased_commits, erased_paths
+
+    if ledger_digest is not None and (not isinstance(ledger_digest, str) or not _SHA256_RE.match(ledger_digest)):
+        _fatal(result, "tombstone_mismatch", f"{context}.ledger_digest must be a sha256 digest")
+        return erased_commits, erased_paths
+
+    if revoked_ids is not None:
+        try:
+            computed = tombstone_ledger_digest_fn(revoked_ids)
+        except ValueError as exc:
+            _fatal(result, "tombstone_mismatch", f"{context}.revoked_vault_ids invalid: {exc}")
+            return erased_commits, erased_paths
+        if erasure_count is not None and erasure_count != len(revoked_ids):
+            _fatal(result, "tombstone_mismatch", f"{context}.erasure_count does not match revoked_vault_ids length")
+            return erased_commits, erased_paths
+        if ledger_digest is not None and ledger_digest != computed:
+            _fatal(result, "tombstone_mismatch", f"{context}.ledger_digest does not match revoked_vault_ids")
+            return erased_commits, erased_paths
+
+    raw_commits = obj.get("erased_commits")
+    if raw_commits is not None:
+        if not isinstance(raw_commits, list) or any(not isinstance(c, str) or not _SHA256_RE.match(c) for c in raw_commits):
+            _fatal(result, "malformed", f"{context}.erased_commits must be a list of sha256 digests")
+            return erased_commits, erased_paths
+        erased_commits.update(raw_commits)
+
+    raw_paths = obj.get("erased_paths")
+    if raw_paths is not None:
+        if not isinstance(raw_paths, list) or any(not isinstance(p, str) or not p for p in raw_paths):
+            _fatal(result, "malformed", f"{context}.erased_paths must be a list of non-empty strings")
+            return erased_commits, erased_paths
+        erased_paths.update(raw_paths)
+
+    return erased_commits, erased_paths
+
+
+def _resolve_receipt_path(receipts: list, path: str):
+    """Resolve `receipts[i].body....` path if present; return (found, value)."""
+    parts = path.split(".")
+    if not parts or not parts[0].startswith("receipts[") or not parts[0].endswith("]"):
+        return False, None
+    try:
+        idx = int(parts[0][len("receipts["):-1])
+    except ValueError:
+        return False, None
+    if idx < 0 or idx >= len(receipts):
+        return False, None
+    node = receipts[idx]
+    for token in parts[1:]:
+        if "[" in token and token.endswith("]"):
+            key, _, rest = token[:-1].partition("[")
+            if not isinstance(node, dict) or key not in node:
+                return False, None
+            arr = node[key]
+            try:
+                arr_idx = int(rest)
+            except ValueError:
+                return False, None
+            if not isinstance(arr, list) or arr_idx < 0 or arr_idx >= len(arr):
+                return False, None
+            node = arr[arr_idx]
+        else:
+            if not isinstance(node, dict) or token not in node:
+                return False, None
+            node = node[token]
+    return True, node
+
+
+def _check_redactions(
+    result: VerifyResult, receipts: list, disclosure_map: dict, bundle: dict | None = None
+) -> None:
+    ns3s_tombstones = bundle.get("ns3s_tombstones") if isinstance(bundle, dict) else None
+    if not getattr(result, "_has_redactions", True) and ns3s_tombstones is None:
         return
+
+    from .disclose import tombstone_ledger_digest, verify_salted_merkle_proof
+
+    tombstoned_commits: set[str] = set()
+    tombstoned_paths: set[str] = set()
+    if ns3s_tombstones is not None:
+        if not isinstance(ns3s_tombstones, dict):
+            _fatal(result, "malformed", "ns3s_tombstones is not an object")
+        else:
+            commits, paths = _validate_ns3s_tombstone_obj(
+                result, ns3s_tombstones, "ns3s_tombstones", tombstone_ledger_digest
+            )
+            tombstoned_commits.update(commits)
+            tombstoned_paths.update(paths)
+
     redactions: list[tuple[str, dict]] = []
     _iter_redactions(receipts, "receipts", redactions)
+
+    tombstoned_summary: list[str] = []
+    retained_summary: list[str] = []
+
     for path, field in redactions:
         if _required_field_for_path(path, receipts):
             _fatal(result, "redacted_required", f"required field redacted at {path}")
             continue
+
+        disposition = field.get("erasure_disposition")
+        if disposition is not None and disposition not in ("erased", "retained_under_obligation"):
+            _fatal(result, "malformed", f"invalid erasure_disposition at {path}")
+            continue
+        if disposition == "retained_under_obligation" and field.get("erased"):
+            _fatal(result, "claim_contradiction", f"erased field cannot be retained_under_obligation at {path}")
+            continue
+
+        if "tombstone" in field:
+            t_obj = field.get("tombstone")
+            if not isinstance(t_obj, dict):
+                _fatal(result, "malformed", f"tombstone at {path} is not an object")
+                continue
+            c_set, p_set = _validate_ns3s_tombstone_obj(
+                result, t_obj, f"{path}.tombstone", tombstone_ledger_digest
+            )
+            tombstoned_commits.update(c_set)
+            tombstoned_paths.update(p_set)
+
+        if any(k in field for k in ("merkle_root", "merkle_path", "leaf_index", "tree_size")):
+            commit_val = field.get("commit")
+            merkle_root = field.get("merkle_root")
+            leaf_index = field.get("leaf_index")
+            tree_size = field.get("tree_size")
+            merkle_path = field.get("merkle_path")
+            if not verify_salted_merkle_proof(
+                path, commit_val, merkle_root, leaf_index, tree_size, merkle_path
+            ):
+                _fatal(result, "merkle_commit_mismatch", f"salted merkle proof failed at {path}")
+                continue
+
+        is_erased = (
+            bool(field.get("erased"))
+            or disposition == "erased"
+            or ("tombstone" in field)
+            or (path in tombstoned_paths)
+        )
+        if is_erased and isinstance(field.get("commit"), str):
+            tombstoned_commits.add(field["commit"])
+            tombstoned_paths.add(path)
+
         entry = disclosure_map.get(path)
+        if is_erased:
+            if entry is not None:
+                _fatal(result, "erasure_resurrection", f"erased payload re-presented at {path}")
+                continue
+            result.insufficient_reasons.append(f"erased_content:{path}")
+            if path not in tombstoned_summary:
+                tombstoned_summary.append(path)
+            continue
+
         if isinstance(entry, dict) and "salt" in entry and "value" in entry:
             try:
                 commit = commit_field(entry["salt"], entry["value"])
@@ -1092,11 +1250,45 @@ def _check_redactions(result: VerifyResult, receipts: list, disclosure_map: dict
                 continue
             if commit != field.get("commit"):
                 _fatal(result, "commit_mismatch", f"commit mismatch at {path}")
+                continue
+            if commit in tombstoned_commits:
+                _fatal(result, "erasure_resurrection", f"tombstoned commit replayed at {path}")
+                continue
+            if disposition == "retained_under_obligation" and path not in retained_summary:
+                retained_summary.append(path)
             continue
-        if field.get("erased"):
-            result.insufficient_reasons.append(f"erased_content:{path}")
+
+        if isinstance(field.get("commit"), str) and field["commit"] in tombstoned_commits:
+            _fatal(result, "erasure_resurrection", f"tombstoned commit replayed without erasure at {path}")
+            continue
+
+        if disposition == "retained_under_obligation":
+            result.provisional_reasons.append(f"retained_under_obligation:{path}")
+            if path not in retained_summary:
+                retained_summary.append(path)
         else:
             result.provisional_reasons.append(f"redacted_without_disclosure:{path}")
+
+    # Replay checks against disclosure_map and plaintext receipt paths
+    for d_path, entry in disclosure_map.items():
+        if isinstance(entry, dict) and "salt" in entry and "value" in entry:
+            try:
+                commit = commit_field(entry["salt"], entry["value"])
+            except (TypeError, ValueError):
+                continue
+            if commit in tombstoned_commits:
+                _fatal(result, "erasure_resurrection", f"tombstoned commit replayed in disclosure_map at {d_path}")
+
+    for t_path in sorted(tombstoned_paths):
+        found, val = _resolve_receipt_path(receipts, t_path)
+        if found and not (isinstance(val, dict) and val.get("redacted") is True):
+            _fatal(result, "erasure_resurrection", f"erased path re-presented in plaintext at {t_path}")
+
+    if tombstoned_summary:
+        result.summary["erasure_status"] = "TOMBSTONED"
+        result.summary["tombstoned_paths"] = tombstoned_summary
+    if retained_summary:
+        result.summary["retained_under_obligation"] = retained_summary
 
 
 def _check_attestations(result: VerifyResult, receipts: list) -> None:
