@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.6 (Python) / 0.5.4 (Rust) / 0.1.3 (JS) — 2026-12-29
+
+- **0.6 truthful observability & contradiction gating (`27a`–`27d`).** Enforced truthful observability and contradiction-gating checks across the 0.6 verification surface.
+- **B1–B5 hardening & PACMI off-store anchor classification.** Hardened B1–B5 edge cases and classified off-store PACMI anchors as unobservable rather than silently accepted.
+- **Law 7 `.ns3s` v3 persistent tombstones & cross-runtime bridges.** Added `.ns3s` v3 persistent tombstone support with Python and TypeScript read-only bridges and 9 golden fixtures.
+- **3-runtime `--expected-head <digest>` CLI parity.** Added and aligned `--expected-head <digest>` CLI verification across Python, Rust, and TypeScript.
+- **`continuity-receipt/0.7` activation criteria (`SPEC.md` §11.1).** Documented deterministic engineering gates (frozen `sigs` / hybrid Ed25519+ML-DSA-87 quorum semantics, 3-runtime conformance + hostile-input parity vectors, and W3C PAMF / IETF SCITT interoperability without breaking `0.6` wire compatibility) before adding `0.7` to `SUPPORTED_SPECS`.
+- **CI release tooling.** Pinned `npm@11.5.1` in `publish-npm.yml`.
+
 ## 0.5.5 (Python) / 0.5.3 (Rust) — 2026-11-23
 
 Verifier performance optimization release (`afe6859`, zero wire or verdict changes):

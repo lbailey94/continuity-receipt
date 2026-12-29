@@ -616,3 +616,11 @@ Core offline verifiers remain zero-dependency / Ed25519+SHA-256 enabled by
 default; registered PQ algorithms return explicit not-enabled dispatch errors
 distinct from unknown/malformed algorithm identifiers until a PQ backend is
 compiled or enabled.
+
+#### Activation Criteria for `continuity-receipt/0.7`
+
+`continuity-receipt/0.7` remains strictly schema-only (`schema/continuity-receipt-0.7.schema.json`) and is **not** included in `SUPPORTED_SPECS` until all of the following deterministic engineering gates are satisfied:
+
+1. **Frozen `sigs` & hybrid quorum semantics:** Finalize `sigs[]` multi-signature and hybrid `ed25519` + `ml-dsa-87` verification and quorum rules identically across the Python, Rust, and TypeScript verifiers.
+2. **3-runtime conformance & hostile-input parity:** Ship conformance and hostile-input test vectors exercising `sigs[]` (including malformed signatures, mixed-algorithm quorums, and disabled-PQ dispatch errors) with full verdict parity across Python, Rust, and TypeScript.
+3. **Standards interoperability without `0.6` regression:** Incorporate W3C PAMF / IETF SCITT interoperability feedback while preserving strict `0.6` wire compatibility.
