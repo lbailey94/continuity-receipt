@@ -26,7 +26,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import keys, strict_json
+from . import anchor, keys, strict_json, verification
+from .bundle import receipt_digest
 from .canon import canonical_bytes, sha256_prefixed
 from .verify import VerifyResult, verify_bundle
 
@@ -45,6 +46,7 @@ THREAT_DESCRIPTIONS = {
 
 STATUS_SAFE = "SAFE"
 STATUS_VULNERABLE = "VULNERABLE"
+STATUS_UNOBSERVABLE = "UNOBSERVABLE"
 
 
 @dataclass
@@ -76,12 +78,93 @@ class PACMIReport:
     scitt_rfc9943_cose_compliant: bool = False
     scitt_envelope_compliant: bool = False
     offstore_anchor_present: bool = False
+    offstore_anchor_declared: bool = False
+    offstore_anchor_verified: bool = False
     erasure_commitment_present: bool = False
     threats: list[ThreatEvaluation] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _candidate_bundle_digests(bundle_data: dict[str, Any], bundle_digest: str | None) -> set[str]:
+    digests: set[str] = set()
+    if isinstance(bundle_digest, str) and bundle_digest:
+        digests.add(bundle_digest)
+    for r in bundle_data.get("receipts", []):
+        if not isinstance(r, dict):
+            continue
+        try:
+            digests.add(receipt_digest(r))
+        except Exception:
+            pass
+        try:
+            digests.add(sha256_prefixed(canonical_bytes(r)))
+        except Exception:
+            pass
+    return digests
+
+
+def _verify_ots_anchor(
+    ots_proof_bytes: bytes | None,
+    ots_block_header: bytes | dict[int, bytes] | None,
+    candidate_digests: set[str],
+) -> bool:
+    if ots_proof_bytes is None or ots_block_header is None:
+        return False
+    try:
+        if isinstance(ots_block_header, dict):
+            headers = ots_block_header
+        else:
+            proof = anchor.parse_detached(ots_proof_bytes)
+            headers = {
+                att.value: ots_block_header
+                for _, att in proof.leaves
+                if att.kind == "bitcoin"
+            }
+        if not headers:
+            return False
+        return any(
+            anchor.verify_proof(ots_proof_bytes, digest, block_headers=headers).status == "verified"
+            for digest in candidate_digests
+        )
+    except Exception:
+        return False
+
+
+def _verify_caller_offstore_anchor(
+    offstore_anchor: dict[str, Any] | None,
+    bundle_digest: str | None,
+    candidate_digests: set[str],
+    receipts: list[Any],
+) -> bool:
+    if not isinstance(offstore_anchor, dict):
+        return False
+    explicitly_verified = (
+        offstore_anchor.get("verified") is True
+        or offstore_anchor.get("status") == "verified"
+    )
+    if not explicitly_verified:
+        return False
+    if "bundle_digest" in offstore_anchor and offstore_anchor.get("bundle_digest") != bundle_digest:
+        return False
+    if "digest" in offstore_anchor and offstore_anchor.get("digest") not in candidate_digests:
+        return False
+    if "target_digest" in offstore_anchor and offstore_anchor.get("target_digest") not in candidate_digests:
+        return False
+    if "head_digest" in offstore_anchor:
+        head_digests = {
+            r["body"]["head_digest"]
+            for r in receipts
+            if isinstance(r, dict)
+            and r.get("type") == "state.commitment"
+            and isinstance(r.get("body"), dict)
+            and isinstance(r["body"].get("head_digest"), str)
+        }
+        if offstore_anchor.get("head_digest") not in head_digests:
+            return False
+    return True
 
 
 def _simulate_attack_refusal(bundle: dict[str, Any], mutator) -> bool:
@@ -104,6 +187,11 @@ def evaluate_pacmi(
     scitt_statement_cose: bytes | None = None,
     scitt_receipt_cose: bytes | None = None,
     scitt_ts_pubkey_did: str | None = None,
+    ots_proof_bytes: bytes | None = None,
+    ots_block_header: bytes | dict[int, bytes] | None = None,
+    verification_receipt: dict[str, Any] | None = None,
+    ns3s_erasure_ledger_digest: str | None = None,
+    ns3s_erasure_count: int | None = None,
 ) -> PACMIReport:
     """Evaluates a Continuity Receipt bundle against the 10-point PACMI threat matrix."""
     report = PACMIReport()
@@ -121,6 +209,7 @@ def evaluate_pacmi(
     receipts = bundle_data.get("receipts", [])
     if receipts:
         report.spec_version = receipts[0].get("spec")
+    candidate_digests = _candidate_bundle_digests(bundle_data, report.bundle_digest)
 
     # Check local CPR JSON signed-chain readiness (NOT RFC 9942/9943 COSE/CBOR/vdp wire compliance)
     has_valid_signatures = bool(receipts) and all(
@@ -359,84 +448,148 @@ def evaluate_pacmi(
         )
     )
 
-    # T09: Snapshot Rollback (Requires Off-Store Anchor)
-    # Checks whether an off-store anchor or independent commitment is registered
-    has_anchor = False
-    if offstore_anchor:
-        has_anchor = True
-    else:
-        # Check if bundle contains external anchor references
-        for r in receipts:
-            body = r.get("body", {})
-            if "anchor_ref" in body or "offstore_digest" in body or r.get("type") == "state.commitment":
-                # If commitment is marked external/anchored
-                if body.get("anchor_location") == "offstore" or body.get("offstore"):
-                    has_anchor = True
-                    break
-        if not has_anchor:
-            if bool(bundle_data.get("anchors")):
-                has_anchor = True
-            elif isinstance(bundle_data.get("chain_head"), dict) and bundle_data["chain_head"].get("anchored"):
-                has_anchor = True
+    # T09: Snapshot Rollback (Requires Verified Off-Store Anchor Proof)
+    # Self-declared in-bundle fields are recorded as declared_only (UNOBSERVABLE),
+    # never as verified SAFE.
+    in_bundle_declared = False
+    for r in receipts:
+        body = r.get("body", {})
+        if not isinstance(body, dict):
+            continue
+        if "anchor_ref" in body or "offstore_digest" in body or r.get("type") == "state.commitment":
+            if body.get("anchor_location") == "offstore" or body.get("offstore"):
+                in_bundle_declared = True
+                break
+    if not in_bundle_declared:
+        if bool(bundle_data.get("anchors")):
+            in_bundle_declared = True
+        elif isinstance(bundle_data.get("chain_head"), dict) and bool(bundle_data["chain_head"].get("anchored")):
+            in_bundle_declared = True
 
-    report.offstore_anchor_present = has_anchor
+    ots_ok = _verify_ots_anchor(ots_proof_bytes, ots_block_header, candidate_digests)
+    vr_ok = False
+    if verification_receipt is not None:
+        vr_res = verification.verify_verification_receipt(verification_receipt, bundle=bundle_data)
+        vr_ok = bool(vr_res.valid and vr_res.digest_match is True and vr_res.verdict == "TRUSTED")
+    caller_anchor_ok = _verify_caller_offstore_anchor(
+        offstore_anchor, report.bundle_digest, candidate_digests, receipts
+    )
+
+    offstore_verified = bool(scitt_ok or ots_ok or vr_ok or caller_anchor_ok)
+    offstore_declared = bool(in_bundle_declared or offstore_anchor is not None or offstore_verified)
+
+    report.offstore_anchor_declared = offstore_declared
+    report.offstore_anchor_verified = offstore_verified
+    report.offstore_anchor_present = offstore_verified
+
+    if offstore_verified:
+        t09_status = STATUS_SAFE
+        t09_result = "verified"
+        t09_details = "Verified external off-store proof refuses rollback when store state is restored to older snapshot"
+        t09_treat = "read-time: rejected (verified off-store anchor mismatch on restore)"
+    elif offstore_declared:
+        t09_status = STATUS_UNOBSERVABLE
+        t09_result = "unobservable"
+        t09_details = "Unobservable: Off-store anchor declared without verified cryptographic proof (SCITT, OTS, or verification receipt)"
+        t09_treat = "read-time: unobservable (declared-only off-store anchor; no cryptographic proof verified)"
+    else:
+        t09_status = STATUS_VULNERABLE
+        t09_result = "unverified"
+        t09_details = "Vulnerable: Store-internal commitment rolls back with disk snapshot without an off-store anchor"
+        t09_treat = "read-time: accepted (stale snapshot served without anchor)"
+
     threat_evals.append(
         ThreatEvaluation(
             code="T09",
             name="Snapshot Rollback",
             description=THREAT_DESCRIPTIONS["T09_snapshot_rollback"],
-            status=STATUS_SAFE if has_anchor else STATUS_VULNERABLE,
-            mitigation="Off-store anchor (independent ledger / external commitment)",
-            details="External anchor refuses rollback when store state is restored to older snapshot"
-            if has_anchor
-            else "Vulnerable: Store-internal commitment rolls back with disk snapshot without an off-store anchor",
+            status=t09_status,
+            mitigation="Off-store anchor (verified SCITT / OTS / signed verification receipt)",
+            details=t09_details,
             property="T09: External Freshness (Snapshot Rollback Refusal)",
-            evidence="Off-store anchor (independent ledger / external commitment)",
-            result="verified" if has_anchor else "unverified",
-            detection_point_and_treatment="read-time: rejected (anchor mismatch on restore)"
-            if has_anchor
-            else "read-time: accepted (stale snapshot served without anchor)",
+            evidence="Off-store anchor (verified external cryptographic commitment)",
+            result=t09_result,
+            detection_point_and_treatment=t09_treat,
         )
     )
 
-    # T10: Erasure Resurrection (Requires Erasure-Aware Commitment)
-    # Checks whether commitments carry erasure_count, erased_ids_digest, or revision
-    has_erasure_commitment = False
+    # T10: Erasure Resurrection (Requires Erasure-Aware Commitment + Verified Off-Store Proof + Optional .ns3s Binding)
+    erasure_commitments: list[dict[str, Any]] = []
     for r in receipts:
         if r.get("type") == "state.commitment":
             body = r.get("body", {})
+            if not isinstance(body, dict):
+                continue
             if (
                 "erasure_count" in body
                 or "erased_crystal_ids_digest" in body
                 or "erased_ids_digest" in body
                 or body.get("revision") is not None
             ):
-                has_erasure_commitment = True
-                break
+                erasure_commitments.append(body)
 
+    has_erasure_commitment = bool(erasure_commitments)
     report.erasure_commitment_present = has_erasure_commitment
-    # T10 is safe if both an off-store anchor and an erasure-aware commitment are present
-    t10_safe = has_anchor and has_erasure_commitment
+
+    ns3s_binding_ok = True
+    if ns3s_erasure_ledger_digest is not None or ns3s_erasure_count is not None:
+        if not has_erasure_commitment:
+            ns3s_binding_ok = False
+        else:
+            ns3s_binding_ok = any(
+                (
+                    ns3s_erasure_count is None
+                    or (
+                        not isinstance(body.get("erasure_count"), bool)
+                        and body.get("erasure_count") == ns3s_erasure_count
+                    )
+                )
+                and (
+                    ns3s_erasure_ledger_digest is None
+                    or (body.get("erased_ids_digest") or body.get("erased_crystal_ids_digest"))
+                    == ns3s_erasure_ledger_digest
+                )
+                for body in erasure_commitments
+            )
+
+    if not has_erasure_commitment:
+        t10_status = STATUS_VULNERABLE
+        t10_result = "unverified"
+        t10_details = "Vulnerable: High-water count alone cannot detect resurrection; requires erasure_count & verified off-store anchor"
+        t10_treat = "read-time: accepted (resurrected record served)"
+    elif not ns3s_binding_ok:
+        t10_status = STATUS_VULNERABLE
+        t10_result = "unverified"
+        t10_details = "Vulnerable: State commitment erasure fields do not match the .ns3s tombstone ledger digest or erasure_count"
+        t10_treat = "read-time: rejected/mismatched (.ns3s tombstone ledger digest or erasure_count mismatch)"
+    elif offstore_verified:
+        t10_status = STATUS_SAFE
+        t10_result = "verified"
+        t10_details = "Erasure-aware commitment bound to verified off-store proof refuses pre-erasure state restoration"
+        t10_treat = "read-time: rejected (revision mismatch / erased crystal resurrected)"
+    elif offstore_declared:
+        t10_status = STATUS_UNOBSERVABLE
+        t10_result = "unobservable"
+        t10_details = "Unobservable: Erasure-aware commitment present, but off-store anchor is declared-only without verified cryptographic proof"
+        t10_treat = "read-time: unobservable (erasure commitment ungrounded without verified off-store proof)"
+    else:
+        t10_status = STATUS_VULNERABLE
+        t10_result = "unverified"
+        t10_details = "Vulnerable: Requires off-store anchor to prevent erasure commitment from rolling back"
+        t10_treat = "read-time: accepted (resurrected record served)"
+
     threat_evals.append(
         ThreatEvaluation(
             code="T10",
             name="Erasure Resurrection",
             description=THREAT_DESCRIPTIONS["T10_erase_resurrect"],
-            status=STATUS_SAFE if t10_safe else STATUS_VULNERABLE,
-            mitigation="Erasure-aware set commitment (erasure_count + erased_ids_digest)",
-            details="Erasure-aware commitment ensures restoring pre-erasure copy fails revision check"
-            if t10_safe
-            else (
-                "Vulnerable: High-water count alone cannot detect resurrection; requires erasure_count & off-store anchor"
-                if not has_erasure_commitment
-                else "Vulnerable: Requires off-store anchor to prevent erasure commitment from rolling back"
-            ),
+            status=t10_status,
+            mitigation="Erasure-aware set commitment (erasure_count + erased_ids_digest) bound to verified off-store proof",
+            details=t10_details,
             property="T10: Cryptographic Erasure Preservation (Resurrection Refusal)",
-            evidence="Erasure-aware set commitment (erasure_count + erased_ids_digest + revision) anchored off-store",
-            result="verified" if t10_safe else "unverified",
-            detection_point_and_treatment="read-time: rejected (revision mismatch / erased crystal resurrected)"
-            if t10_safe
-            else "read-time: accepted (resurrected record served)",
+            evidence="Erasure-aware set commitment (erasure_count + erased_ids_digest + revision) bound to verified off-store proof",
+            result=t10_result,
+            detection_point_and_treatment=t10_treat,
         )
     )
 
@@ -467,6 +620,11 @@ def format_w3c_4field_table(report: PACMIReport) -> str:
 
 def format_report_cli(report: PACMIReport, show_table: bool = False) -> str:
     """Formats the PACMI evaluation report for terminal presentation."""
+    anchor_label = (
+        "VERIFIED"
+        if report.offstore_anchor_verified
+        else ("DECLARED ONLY (UNVERIFIED)" if report.offstore_anchor_declared else "ABSENT")
+    )
     lines = [
         "================================================================================",
         "          W3C PACMI / AGMI At-Rest Threat Conformance Evaluation",
@@ -476,7 +634,7 @@ def format_report_cli(report: PACMIReport, show_table: bool = False) -> str:
         f"  Spec Alignment:             {report.spec_version or 'continuity-receipt/0.5'}",
         f"  CPR JSON Signed-Chain:      {'READY' if report.cpr_signed_chain_ready else 'NOT READY'}",
         f"  SCITT RFC 9942/9943 COSE:   {'COMPLIANT (COSE_Sign1 + RFC 9942 vdp verified)' if report.scitt_rfc9943_cose_compliant else 'NONCOMPLIANT (cpr-json only; no COSE/CBOR/vdp)'}",
-        f"  Off-Store Anchor:           {'PRESENT' if report.offstore_anchor_present else 'ABSENT'}",
+        f"  Off-Store Anchor:           {anchor_label}",
         f"  Erasure-Aware Commitment:   {'PRESENT' if report.erasure_commitment_present else 'ABSENT'}",
         "--------------------------------------------------------------------------------",
         "  THREAT MATRIX EVALUATION (10/10 ATTACK SCENARIOS):",
@@ -484,11 +642,16 @@ def format_report_cli(report: PACMIReport, show_table: bool = False) -> str:
     ]
 
     for t in report.threats:
-        marker = "[✓]" if t.status == STATUS_SAFE else "[!]"
+        if t.status == STATUS_SAFE:
+            marker = "[✓]"
+        elif t.status == STATUS_UNOBSERVABLE:
+            marker = "[?]"
+        else:
+            marker = "[!]"
         lines.append(
             f"  {marker} [{t.code}] {t.name:<24} {t.status:<12} | {t.mitigation}"
         )
-        if t.status == STATUS_VULNERABLE:
+        if t.status != STATUS_SAFE:
             lines.append(f"        -> Note: {t.details}")
 
     if show_table:

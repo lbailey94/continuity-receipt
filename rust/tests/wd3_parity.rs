@@ -115,7 +115,7 @@ fn resign_chain_from_zero(bundle: &mut Value, key: &SigningKey) {
 #[test]
 fn eighty_vectors_exact_verdicts_and_ordered_error_codes() {
     let entries = all_manifest_entries();
-    assert_eq!(entries.len(), 80, "expected 80 vectors across 3 manifests");
+    assert_eq!(entries.len(), 84, "expected 84 vectors across 3 manifests");
 
     let dir = vectors_dir();
     let mut multi_code_observed: Vec<(String, Vec<String>)> = Vec::new();
@@ -266,7 +266,7 @@ fn fail_fast_returns_single_primary_error_on_all_42_untrusted_vectors() {
             assert_eq!(result.codes(), vec![primary], "{file}");
         }
     }
-    assert_eq!(untrusted_count, 42, "expected 42 UNTRUSTED vectors");
+    assert_eq!(untrusted_count, 44, "expected 44 UNTRUSTED vectors");
 
     // Non-parseable / early-rejection bundles under fail_fast=true
     let early = verify_bundle_with_options(

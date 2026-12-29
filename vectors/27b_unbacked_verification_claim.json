@@ -1,0 +1,188 @@
+{
+  "spec": "continuity-receipt/0.6",
+  "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+  "receipts": [
+    {
+      "spec": "continuity-receipt/0.6",
+      "receipt_id": "urn:uuid:a063298f-9993-56a7-9f3c-634b63f2ae40",
+      "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+      "issued_at": "2026-10-01T12:00:00Z",
+      "issuer": {
+        "kind": "agent",
+        "id": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs"
+      },
+      "type": "session.pass.created",
+      "seq": 0,
+      "prev": null,
+      "body": {
+        "gate_id": "local:truthful-obs",
+        "mandala_class": "local",
+        "quotas": {
+          "cpu_ms": 0,
+          "mem_mb": 0,
+          "disk_mb": 0,
+          "wall_ms": 0
+        },
+        "expires_at": "2026-10-02T12:00:00Z",
+        "policy_version": "truthful-obs-policy/1",
+        "mandate_ref": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "agent_id": "local-agent"
+      },
+      "sig": {
+        "alg": "ed25519",
+        "key": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "value": "gshl4KNBQrGCehipwWf5O_YimIoR_QKmOeI2li6iSrd_L9hWsEz3qWDcNr8BV8NclrSJ5hQNQ6wmdCSwO7LvCw"
+      }
+    },
+    {
+      "spec": "continuity-receipt/0.6",
+      "receipt_id": "urn:uuid:1dff63a5-0089-5a03-a726-6117eed63cd3",
+      "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+      "issued_at": "2026-10-01T12:00:01Z",
+      "issuer": {
+        "kind": "agent",
+        "id": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs"
+      },
+      "type": "authority.grant",
+      "seq": 1,
+      "prev": "sha256:dfb4e646725428428b5138c1146263915dbfd03f452f619e60e3e0c753cc98a6",
+      "body": {
+        "grant_id": "urn:uuid:00000000-0000-7000-8000-000000000027",
+        "principal": {
+          "id": "did:web:lab.example",
+          "assurance": "self_asserted"
+        },
+        "agent": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "scope": [
+          "memory.read",
+          "receipts.emit"
+        ],
+        "granted_at": "2026-10-01T12:00:01Z",
+        "review_policy": "none",
+        "constraints": {
+          "memory.read": {
+            "max_rows": 100
+          }
+        },
+        "policy_ref": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "gate_ref": "urn:local:gate-pass:0027",
+        "expires_at": "2026-10-02T12:00:00Z"
+      },
+      "sig": {
+        "alg": "ed25519",
+        "key": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "value": "8ky5xi74QrWkWRu3igH8z8Ejwr5A9uk20CE90CA_QfZxjF5BkZYfjv4y1Ix8L5zRtR52fDLD3LgrWqMebLaQBA"
+      }
+    },
+    {
+      "spec": "continuity-receipt/0.6",
+      "receipt_id": "urn:uuid:c9cb47de-ba5e-5232-8552-120fcc6588b5",
+      "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+      "issued_at": "2026-10-01T12:00:02Z",
+      "issuer": {
+        "kind": "agent",
+        "id": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs"
+      },
+      "type": "task.decision",
+      "seq": 2,
+      "prev": "sha256:520085d6decb3cde540b2a9e5515a1bbbd20d1c24d90d966dbabd908f9453025",
+      "body": {
+        "action": "observability.verify",
+        "action_args_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "model": {
+          "provider": "local",
+          "id": "none"
+        },
+        "input_provenance": {
+          "policy_id": "truthful-obs-policy/1",
+          "allowed_sources": [
+            "local"
+          ],
+          "observed_sources_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "decision": "allow",
+        "policy_version": "truthful-obs-policy/1",
+        "authority_ref": "sha256:520085d6decb3cde540b2a9e5515a1bbbd20d1c24d90d966dbabd908f9453025"
+      },
+      "sig": {
+        "alg": "ed25519",
+        "key": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "value": "rDYxiCfT7nqfZhcGFWtewVZZDf4afg65fMTPjs4PAf3fV4BS-cE_QbtaAuu6mBms0PdVPLSPToFUv5aTlBzLAg"
+      }
+    },
+    {
+      "spec": "continuity-receipt/0.6",
+      "receipt_id": "urn:uuid:19374ec5-caca-537e-9137-ec2424db00aa",
+      "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+      "issued_at": "2026-10-01T12:00:03Z",
+      "issuer": {
+        "kind": "agent",
+        "id": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs"
+      },
+      "type": "task.execution",
+      "seq": 3,
+      "prev": "sha256:2d57fad95e15c93891707283658230f40efe84f264ee500bcd25631e5cb5669c",
+      "body": {
+        "tool_calls": [
+          {
+            "name": "verify",
+            "args_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "result_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ],
+        "egress": [],
+        "resources": {
+          "cpu_ms": 0,
+          "mem_peak_mb": 0,
+          "disk_peak_mb": 0
+        },
+        "sandbox_class": "none",
+        "authority_ref": "sha256:520085d6decb3cde540b2a9e5515a1bbbd20d1c24d90d966dbabd908f9453025",
+        "negative_scope": {
+          "unchecked": [
+            {
+              "item": "kernel_syscall_trace",
+              "status": "unchecked",
+              "reason": "ptrace trace not enabled"
+            }
+          ],
+          "claims": [
+            {
+              "item": "sandbox_policy_enforced",
+              "status": "verified",
+              "proof_ref": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          ]
+        }
+      },
+      "sig": {
+        "alg": "ed25519",
+        "key": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "value": "zvXD_wKNI-zUYzDyEg85rdZNf0S-vDjg7TxuVk5tf-htyRAUzVp_RjcUuZNJEfzzJ3p-0sJ7bVnrGYFe5Q2nAg"
+      }
+    },
+    {
+      "spec": "continuity-receipt/0.6",
+      "receipt_id": "urn:uuid:213d0cc5-4c55-59f5-8749-7479cba868ca",
+      "task_id": "urn:uuid:083048bf-3915-538a-a657-1d5254e416ad",
+      "issued_at": "2026-10-01T12:00:05Z",
+      "issuer": {
+        "kind": "agent",
+        "id": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs"
+      },
+      "type": "task.termination",
+      "seq": 4,
+      "prev": "sha256:284145d3b531fd4e1aaa48ab516dce62bc5a97904774f59c55dc90c2de58f093",
+      "body": {
+        "reason": "completed",
+        "limits_at_stop": {},
+        "remaining": {}
+      },
+      "sig": {
+        "alg": "ed25519",
+        "key": "did:key:z6Mko6YaqVmLgmifxf1KhP7MgcKHPRWoqApJ6JtgenCnVRMs",
+        "value": "Dmeu13hULZQetuoYL2_M3DJ0X2duUble89Z_PfP8X7_hzHWP5HGDj3f1sDX7Q156bG2LOoUfP_CO8Qzes6BDDg"
+      }
+    }
+  ]
+}

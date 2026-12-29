@@ -23,6 +23,7 @@ MAX_BUNDLE_BYTES = 8 * 1024 * 1024
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MERKLE_RE = re.compile(r"^merkle-sha256:[0-9a-f]{64}$")
 _SCALAR_TYPES = (str, int, bool, type(None), float)
+_OBS_SPECS = ("continuity-receipt/0.6", "continuity-receipt/0.7")
 
 
 @dataclass
@@ -293,6 +294,7 @@ def verify_bundle(
         task_id = bundle.get("task_id")
         expected_prev = None
         digest_cache: dict[int, str | None] = {}
+        sig_verified: dict[int, bool] = {}
 
         for index, receipt in enumerate(receipts):
             if not isinstance(receipt, dict):
@@ -364,6 +366,8 @@ def verify_bundle(
                     _fatal(result, "bad_signature", "receipt is not canonically encodable", rid)
                 elif not keys.verify(issuer_id, message, sig["value"]):
                     _fatal(result, "bad_signature", "signature does not verify", rid)
+                else:
+                    sig_verified[id(receipt)] = True
 
         disclosure_map = bundle.get("disclosure_map")
         if not isinstance(disclosure_map, dict):
@@ -377,6 +381,10 @@ def verify_bundle(
         _check_revocations(result, bundle, well_formed, external_revocations, eval_dt=eval_dt)
         _check_anchors(result, bundle, well_formed, require_anchor, digest_cache)
         _check_chain_head(result, bundle, well_formed, require_anchor, digest_cache)
+        backed_refs = _collect_backed_refs(bundle, well_formed, digest_cache, sig_verified)
+        _check_negative_scope(result, well_formed, backed_refs)
+        _check_cross_layer_anchors(result, bundle, well_formed, require_anchor, backed_refs)
+        _check_causal_relations(result, receipts, digest_cache)
     except _FailFastAbort:
         pass
 
@@ -1145,6 +1153,273 @@ def _check_chain_head(
         _fatal(result, "head_anchor_invalid", "chain_head anchored entry is invalid")
         return
     result.summary["chain_head"] = {"seq": last.get("seq"), "anchored": anchored.get("type")}
+
+
+def _collect_backed_refs(
+    bundle: dict,
+    receipts: list,
+    digest_cache: dict[int, str | None],
+    sig_verified: dict[int, bool],
+) -> set[str]:
+    """Return verified receipt digests and anchor hashes with non-empty anchor metadata."""
+    backed: set[str] = set()
+    by_id: dict[str, dict] = {}
+    for r in receipts:
+        rid = r.get("receipt_id")
+        if isinstance(rid, str):
+            by_id[rid] = r
+        digest = digest_cache.get(id(r))
+        if digest is not None and sig_verified.get(id(r)):
+            backed.add(digest)
+    anchors = bundle.get("anchors")
+    if isinstance(anchors, list):
+        for anchor in anchors:
+            if not isinstance(anchor, dict):
+                continue
+            target_key = anchor.get("target")
+            target = by_id.get(target_key) if isinstance(target_key, str) else None
+            if target is None:
+                continue
+            digest = digest_cache.get(id(target))
+            meta = anchor.get("anchor")
+            if (
+                digest is not None
+                and anchor.get("hash") == digest
+                and isinstance(meta, dict)
+                and len(meta) > 0
+                and meta.get("type") in ANCHOR_TYPES
+            ):
+                backed.add(anchor["hash"])
+    return backed
+
+
+def _check_negative_scope(
+    result: VerifyResult,
+    receipts: list,
+    backed_refs: set[str],
+) -> None:
+    """0.6/0.7 negative_scope: typed unchecked items, contradiction refusal, and proof_ref backing."""
+    all_unchecked_items: set[str] = set()
+    for receipt in receipts:
+        if receipt.get("spec") not in _OBS_SPECS:
+            continue
+        body = receipt.get("body")
+        if not isinstance(body, dict):
+            continue
+        neg = body.get("negative_scope")
+        if neg is None:
+            continue
+        rid = receipt.get("receipt_id")
+        if not isinstance(neg, dict):
+            _fatal(result, "malformed", "negative_scope must be an object", rid)
+            continue
+        unchecked = neg.get("unchecked")
+        if unchecked is not None:
+            if not isinstance(unchecked, list):
+                _fatal(result, "malformed", "negative_scope.unchecked must be a list", rid)
+            else:
+                for entry in unchecked:
+                    if not isinstance(entry, dict):
+                        _fatal(result, "malformed", "negative_scope.unchecked entry must be an object", rid)
+                        continue
+                    item = entry.get("item")
+                    if not isinstance(item, str) or not item:
+                        _fatal(result, "malformed", "negative_scope.unchecked item must be nonempty text", rid)
+                        continue
+                    status = entry.get("status")
+                    if status in ("verified", "proof_attached", "confirmed"):
+                        _fatal(
+                            result,
+                            "claim_contradiction",
+                            f"unchecked item {item!r} cannot have status {status!r}",
+                            rid,
+                        )
+                        continue
+                    if status not in ("unchecked", "unobservable", "disclosed_erased"):
+                        _fatal(
+                            result,
+                            "malformed",
+                            f"negative_scope.unchecked status is invalid for {item!r}",
+                            rid,
+                        )
+                        continue
+                    reason = entry.get("reason")
+                    if reason is not None and not isinstance(reason, str):
+                        _fatal(
+                            result,
+                            "malformed",
+                            f"negative_scope.unchecked reason must be a string for {item!r}",
+                            rid,
+                        )
+                        continue
+                    all_unchecked_items.add(item)
+
+    for receipt in receipts:
+        if receipt.get("spec") not in _OBS_SPECS:
+            continue
+        body = receipt.get("body")
+        if not isinstance(body, dict):
+            continue
+        neg = body.get("negative_scope")
+        if not isinstance(neg, dict):
+            continue
+        rid = receipt.get("receipt_id")
+        claims = neg.get("claims")
+        if claims is None:
+            continue
+        if not isinstance(claims, list):
+            _fatal(result, "malformed", "negative_scope.claims must be a list", rid)
+            continue
+        for entry in claims:
+            if not isinstance(entry, dict):
+                _fatal(result, "malformed", "negative_scope.claims entry must be an object", rid)
+                continue
+            item = entry.get("item")
+            if not isinstance(item, str) or not item:
+                _fatal(result, "malformed", "negative_scope.claims item must be nonempty text", rid)
+                continue
+            status = entry.get("status")
+            if status not in ("verified", "unverified"):
+                _fatal(
+                    result,
+                    "malformed",
+                    f"negative_scope.claims status is invalid for {item!r}",
+                    rid,
+                )
+                continue
+            proof_ref = entry.get("proof_ref")
+            if proof_ref is not None and not isinstance(proof_ref, str):
+                _fatal(
+                    result,
+                    "malformed",
+                    f"negative_scope.claims proof_ref must be a string for {item!r}",
+                    rid,
+                )
+                continue
+            if status == "verified":
+                if item in all_unchecked_items:
+                    _fatal(
+                        result,
+                        "claim_contradiction",
+                        f"claim {item!r} marked verified contradicts negative_scope.unchecked",
+                        rid,
+                    )
+                elif not isinstance(proof_ref, str) or not proof_ref or proof_ref not in backed_refs:
+                    _fatal(
+                        result,
+                        "unbacked_verification_claim",
+                        f"verified claim {item!r} lacks a resolving proof_ref",
+                        rid,
+                    )
+
+    if all_unchecked_items:
+        result.summary["unobservable_claims"] = sorted(all_unchecked_items)
+
+
+def _check_cross_layer_anchors(
+    result: VerifyResult,
+    bundle: dict,
+    receipts: list,
+    require_anchor: bool,
+    backed_refs: set[str],
+) -> None:
+    """0.6/0.7 cross_layer_anchors: typed cross-layer anchor disclosures and proof_ref resolution."""
+    unobservable_anchors: list[str] = []
+
+    def check_entries(entries, rid) -> None:
+        if not isinstance(entries, list):
+            _fatal(result, "anchor_invalid", "cross_layer_anchors must be a list", rid)
+            return
+        for entry in entries:
+            if not isinstance(entry, dict):
+                _fatal(result, "anchor_invalid", "cross_layer_anchors entry must be an object", rid)
+                continue
+            layer = entry.get("layer")
+            if not isinstance(layer, str) or not layer:
+                _fatal(result, "anchor_invalid", "cross_layer_anchors layer must be nonempty text", rid)
+                continue
+            anchor_type = entry.get("anchor_type")
+            if not isinstance(anchor_type, str) or not anchor_type:
+                _fatal(result, "anchor_invalid", "cross_layer_anchors anchor_type must be nonempty text", rid)
+                continue
+            reference = entry.get("reference")
+            if not isinstance(reference, str) or not _SHA256_RE.fullmatch(reference):
+                _fatal(result, "anchor_invalid", "cross_layer_anchors reference must be a sha256 digest", rid)
+                continue
+            binding_mode = entry.get("binding_mode")
+            if binding_mode not in ("declared_only", "proof_attached", "verifier_receipt_bound"):
+                _fatal(result, "anchor_invalid", "cross_layer_anchors binding_mode is invalid", rid)
+                continue
+            proof_ref = entry.get("proof_ref")
+            if proof_ref is not None and not isinstance(proof_ref, str):
+                _fatal(result, "anchor_invalid", "cross_layer_anchors proof_ref must be a string", rid)
+                continue
+            if binding_mode == "declared_only":
+                tag = f"{layer}:{reference}"
+                if tag not in unobservable_anchors:
+                    unobservable_anchors.append(tag)
+                if require_anchor:
+                    result.provisional_reasons.append(f"cross_layer_anchor_unverified:{layer}:{reference}")
+            else:
+                if not isinstance(proof_ref, str) or not proof_ref or proof_ref not in backed_refs:
+                    _fatal(
+                        result,
+                        "unbacked_verification_claim",
+                        f"cross_layer_anchors {layer}:{reference} with {binding_mode} lacks a resolving proof_ref",
+                        rid,
+                    )
+
+    if bundle.get("spec") in _OBS_SPECS and bundle.get("cross_layer_anchors") is not None:
+        check_entries(bundle.get("cross_layer_anchors"), None)
+
+    for receipt in receipts:
+        if receipt.get("spec") not in _OBS_SPECS:
+            continue
+        body = receipt.get("body")
+        if not isinstance(body, dict):
+            continue
+        if body.get("cross_layer_anchors") is not None:
+            check_entries(body.get("cross_layer_anchors"), receipt.get("receipt_id"))
+
+    if unobservable_anchors:
+        result.summary["unobservable_anchors"] = unobservable_anchors
+
+
+def _check_causal_relations(
+    result: VerifyResult,
+    receipts: list,
+    digest_cache: dict[int, str | None],
+) -> None:
+    """0.6/0.7 causal_relations: validate shape and flag unknown/unresolved relations as INSUFFICIENT_EVIDENCE."""
+    prior_digests: set[str] = set()
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        rid = receipt.get("receipt_id")
+        body = receipt.get("body")
+        if receipt.get("spec") in _OBS_SPECS and isinstance(body, dict):
+            relations = body.get("causal_relations")
+            if relations is not None:
+                if not isinstance(relations, list):
+                    _fatal(result, "malformed", "causal_relations must be a list", rid)
+                else:
+                    for entry in relations:
+                        if not isinstance(entry, dict):
+                            _fatal(result, "malformed", "causal_relations entry must be an object", rid)
+                            continue
+                        ref = entry.get("ref")
+                        if not isinstance(ref, str) or not _SHA256_RE.fullmatch(ref):
+                            _fatal(result, "malformed", "causal_relations ref must be a sha256 digest", rid)
+                            continue
+                        relation = entry.get("relation")
+                        if relation not in ("parent", "supersedes", "unknown"):
+                            _fatal(result, "malformed", "causal_relations relation is invalid", rid)
+                            continue
+                        if relation == "unknown" or ref not in prior_digests:
+                            result.insufficient_reasons.append(f"relation_unknown:{ref}")
+        digest = digest_cache.get(id(receipt)) if digest_cache is not None else _try_digest(receipt)
+        if digest is not None:
+            prior_digests.add(digest)
 
 
 def _finish(result: VerifyResult) -> VerifyResult:

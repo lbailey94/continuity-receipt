@@ -36,6 +36,8 @@ import {
 
 export const ANCHOR_TYPES: readonly string[] = ["opentimestamps", "public-chain", "scitt", "custom"];
 export const PROVENANCE_PREFIXES: readonly string[] = ["sha256:", "merkle-sha256:"];
+const OBS_SPECS: readonly string[] = ["continuity-receipt/0.6", "continuity-receipt/0.7"];
+const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
 export const MAX_RECEIPTS = 10_000;
 export const MAX_NESTING_DEPTH = 64;
 export const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
@@ -221,6 +223,8 @@ export async function verifyBundle(
 
   const taskId = bundle["task_id"] ?? null;
   let expectedPrev: string | null = null;
+  const receiptDigests: Array<string | null> = new Array(receipts.length).fill(null);
+  const sigVerified: boolean[] = new Array(receipts.length).fill(false);
 
   for (let index = 0; index < receipts.length; index++) {
     const receipt = receipts[index];
@@ -275,6 +279,7 @@ export async function verifyBundle(
       fatal(result, "chain_break", "prev digest mismatch", rid);
     }
     const digest = await tryDigest(receipt);
+    receiptDigests[index] = digest;
     if (digest === null) {
       fatal(
         result,
@@ -313,6 +318,8 @@ export async function verifyBundle(
         if (message !== null) {
           if (!(await verifyEd25519(issuerId, message, sig["value"] as string))) {
             fatal(result, "bad_signature", "signature does not verify", rid);
+          } else {
+            sigVerified[index] = true;
           }
         }
       }
@@ -332,6 +339,10 @@ export async function verifyBundle(
   await checkRevocations(result, bundle, wellFormed, externalRevocations);
   await checkAnchors(result, bundle, wellFormed, requireAnchor);
   await checkChainHead(result, bundle, wellFormed, requireAnchor);
+  const backedRefs = await collectBackedRefs(bundle, receipts, receiptDigests, sigVerified);
+  checkNegativeScope(result, wellFormed, backedRefs);
+  checkCrossLayerAnchors(result, bundle, wellFormed, requireAnchor, backedRefs);
+  checkCausalRelations(result, receipts, receiptDigests);
 
   const types = wellFormed.map((receipt) => receipt["type"] ?? null);
   const issuers = new Set<string>();
@@ -1193,6 +1204,332 @@ async function checkChainHead(
     return;
   }
   result.summary["chain_head"] = { seq: last["seq"] ?? null, anchored: anchored["type"] };
+}
+
+function isObsSpec(spec: unknown): boolean {
+  return typeof spec === "string" && OBS_SPECS.includes(spec);
+}
+
+async function collectBackedRefs(
+  bundle: Receipt,
+  receipts: unknown[],
+  receiptDigests: Array<string | null>,
+  sigVerified: boolean[],
+): Promise<Set<string>> {
+  const backed = new Set<string>();
+  const byId = new Map<string, Receipt>();
+  for (let i = 0; i < receipts.length; i++) {
+    const r = receipts[i];
+    if (isPlainObject(r)) {
+      const rid = r["receipt_id"];
+      if (typeof rid === "string") byId.set(rid, r);
+      const digest = receiptDigests[i];
+      if (digest !== null && digest !== undefined && sigVerified[i]) {
+        backed.add(digest);
+      }
+    }
+  }
+  const anchors = bundle["anchors"];
+  if (Array.isArray(anchors)) {
+    for (const anchor of anchors) {
+      if (!isPlainObject(anchor)) continue;
+      const targetKey = anchor["target"];
+      const target = typeof targetKey === "string" ? byId.get(targetKey) : undefined;
+      if (!target) continue;
+      const digest = await tryDigest(target);
+      const meta = anchor["anchor"];
+      if (
+        digest !== null &&
+        anchor["hash"] === digest &&
+        isPlainObject(meta) &&
+        Object.keys(meta).length > 0 &&
+        typeof meta["type"] === "string" &&
+        ANCHOR_TYPES.includes(meta["type"])
+      ) {
+        backed.add(digest);
+      }
+    }
+  }
+  return backed;
+}
+
+function checkNegativeScope(
+  result: VerifyResult,
+  receipts: Receipt[],
+  backedRefs: Set<string>,
+): void {
+  const allUncheckedItems = new Set<string>();
+
+  for (const receipt of receipts) {
+    if (!isObsSpec(receipt["spec"])) continue;
+    const body = receipt["body"];
+    if (!isPlainObject(body)) continue;
+    const negVal = body["negative_scope"] ?? null;
+    if (negVal === null) continue;
+    const rid = receipt["receipt_id"] ?? null;
+    if (!isPlainObject(negVal)) {
+      fatal(result, "malformed", "negative_scope must be an object", rid);
+      continue;
+    }
+    const uncheckedVal = negVal["unchecked"] ?? null;
+    if (uncheckedVal !== null) {
+      if (!Array.isArray(uncheckedVal)) {
+        fatal(result, "malformed", "negative_scope.unchecked must be a list", rid);
+      } else {
+        for (const entry of uncheckedVal) {
+          if (!isPlainObject(entry)) {
+            fatal(result, "malformed", "negative_scope.unchecked entry must be an object", rid);
+            continue;
+          }
+          const item = entry["item"];
+          if (typeof item !== "string" || item === "") {
+            fatal(result, "malformed", "negative_scope.unchecked item must be nonempty text", rid);
+            continue;
+          }
+          const status = entry["status"];
+          if (status === "verified" || status === "proof_attached" || status === "confirmed") {
+            fatal(
+              result,
+              "claim_contradiction",
+              `unchecked item ${repr(item)} cannot have status ${repr(status)}`,
+              rid,
+            );
+            continue;
+          }
+          if (status !== "unchecked" && status !== "unobservable" && status !== "disclosed_erased") {
+            fatal(
+              result,
+              "malformed",
+              `negative_scope.unchecked status is invalid for ${repr(item)}`,
+              rid,
+            );
+            continue;
+          }
+          const reason = entry["reason"] ?? null;
+          if (reason !== null && typeof reason !== "string") {
+            fatal(
+              result,
+              "malformed",
+              `negative_scope.unchecked reason must be a string for ${repr(item)}`,
+              rid,
+            );
+            continue;
+          }
+          allUncheckedItems.add(item);
+        }
+      }
+    }
+  }
+
+  for (const receipt of receipts) {
+    if (!isObsSpec(receipt["spec"])) continue;
+    const body = receipt["body"];
+    if (!isPlainObject(body)) continue;
+    const negVal = body["negative_scope"];
+    if (!isPlainObject(negVal)) continue;
+    const rid = receipt["receipt_id"] ?? null;
+    const claimsVal = negVal["claims"] ?? null;
+    if (claimsVal === null) continue;
+    if (!Array.isArray(claimsVal)) {
+      fatal(result, "malformed", "negative_scope.claims must be a list", rid);
+      continue;
+    }
+    for (const entry of claimsVal) {
+      if (!isPlainObject(entry)) {
+        fatal(result, "malformed", "negative_scope.claims entry must be an object", rid);
+        continue;
+      }
+      const item = entry["item"];
+      if (typeof item !== "string" || item === "") {
+        fatal(result, "malformed", "negative_scope.claims item must be nonempty text", rid);
+        continue;
+      }
+      const status = entry["status"];
+      if (status !== "verified" && status !== "unverified") {
+        fatal(
+          result,
+          "malformed",
+          `negative_scope.claims status is invalid for ${repr(item)}`,
+          rid,
+        );
+        continue;
+      }
+      const proofRef = entry["proof_ref"] ?? null;
+      if (proofRef !== null && typeof proofRef !== "string") {
+        fatal(
+          result,
+          "malformed",
+          `negative_scope.claims proof_ref must be a string for ${repr(item)}`,
+          rid,
+        );
+        continue;
+      }
+      if (status === "verified") {
+        if (allUncheckedItems.has(item)) {
+          fatal(
+            result,
+            "claim_contradiction",
+            `claim ${repr(item)} marked verified contradicts negative_scope.unchecked`,
+            rid,
+          );
+        } else if (typeof proofRef !== "string" || proofRef === "" || !backedRefs.has(proofRef)) {
+          fatal(
+            result,
+            "unbacked_verification_claim",
+            `verified claim ${repr(item)} lacks a resolving proof_ref`,
+            rid,
+          );
+        }
+      }
+    }
+  }
+
+  if (allUncheckedItems.size > 0) {
+    result.summary["unobservable_claims"] = [...allUncheckedItems].sort(compareCodePoints);
+  }
+}
+
+function checkCrossLayerAnchors(
+  result: VerifyResult,
+  bundle: Receipt,
+  receipts: Receipt[],
+  requireAnchor: boolean,
+  backedRefs: Set<string>,
+): void {
+  const unobservableAnchors: string[] = [];
+
+  const checkEntries = (entriesVal: unknown, rid: unknown): void => {
+    if (!Array.isArray(entriesVal)) {
+      fatal(result, "anchor_invalid", "cross_layer_anchors must be a list", rid);
+      return;
+    }
+    for (const entry of entriesVal) {
+      if (!isPlainObject(entry)) {
+        fatal(result, "anchor_invalid", "cross_layer_anchors entry must be an object", rid);
+        continue;
+      }
+      const layer = entry["layer"];
+      if (typeof layer !== "string" || layer === "") {
+        fatal(result, "anchor_invalid", "cross_layer_anchors layer must be nonempty text", rid);
+        continue;
+      }
+      const anchorType = entry["anchor_type"];
+      if (typeof anchorType !== "string" || anchorType === "") {
+        fatal(
+          result,
+          "anchor_invalid",
+          "cross_layer_anchors anchor_type must be nonempty text",
+          rid,
+        );
+        continue;
+      }
+      const reference = entry["reference"];
+      if (typeof reference !== "string" || !SHA256_RE.test(reference)) {
+        fatal(
+          result,
+          "anchor_invalid",
+          "cross_layer_anchors reference must be a sha256 digest",
+          rid,
+        );
+        continue;
+      }
+      const bindingMode = entry["binding_mode"];
+      if (
+        bindingMode !== "declared_only" &&
+        bindingMode !== "proof_attached" &&
+        bindingMode !== "verifier_receipt_bound"
+      ) {
+        fatal(result, "anchor_invalid", "cross_layer_anchors binding_mode is invalid", rid);
+        continue;
+      }
+      const proofRef = entry["proof_ref"] ?? null;
+      if (proofRef !== null && typeof proofRef !== "string") {
+        fatal(result, "anchor_invalid", "cross_layer_anchors proof_ref must be a string", rid);
+        continue;
+      }
+      if (bindingMode === "declared_only") {
+        const tag = `${layer}:${reference}`;
+        if (!unobservableAnchors.includes(tag)) {
+          unobservableAnchors.push(tag);
+        }
+        if (requireAnchor) {
+          result.provisional_reasons.push(`cross_layer_anchor_unverified:${layer}:${reference}`);
+        }
+      } else {
+        if (typeof proofRef !== "string" || proofRef === "" || !backedRefs.has(proofRef)) {
+          fatal(
+            result,
+            "unbacked_verification_claim",
+            `cross_layer_anchors ${layer}:${reference} with ${bindingMode} lacks a resolving proof_ref`,
+            rid,
+          );
+        }
+      }
+    }
+  };
+
+  if (isObsSpec(bundle["spec"]) && (bundle["cross_layer_anchors"] ?? null) !== null) {
+    checkEntries(bundle["cross_layer_anchors"], null);
+  }
+
+  for (const receipt of receipts) {
+    if (!isObsSpec(receipt["spec"])) continue;
+    const body = receipt["body"];
+    if (!isPlainObject(body)) continue;
+    if ((body["cross_layer_anchors"] ?? null) !== null) {
+      checkEntries(body["cross_layer_anchors"], receipt["receipt_id"] ?? null);
+    }
+  }
+
+  if (unobservableAnchors.length > 0) {
+    result.summary["unobservable_anchors"] = unobservableAnchors;
+  }
+}
+
+function checkCausalRelations(
+  result: VerifyResult,
+  receipts: unknown[],
+  receiptDigests: Array<string | null>,
+): void {
+  const priorDigests = new Set<string>();
+  for (let i = 0; i < receipts.length; i++) {
+    const receipt = receipts[i];
+    if (!isPlainObject(receipt)) continue;
+    const rid = receipt["receipt_id"] ?? null;
+    const body = receipt["body"];
+    if (isObsSpec(receipt["spec"]) && isPlainObject(body)) {
+      const relations = body["causal_relations"] ?? null;
+      if (relations !== null) {
+        if (!Array.isArray(relations)) {
+          fatal(result, "malformed", "causal_relations must be a list", rid);
+        } else {
+          for (const entry of relations) {
+            if (!isPlainObject(entry)) {
+              fatal(result, "malformed", "causal_relations entry must be an object", rid);
+              continue;
+            }
+            const ref = entry["ref"];
+            if (typeof ref !== "string" || !SHA256_RE.test(ref)) {
+              fatal(result, "malformed", "causal_relations ref must be a sha256 digest", rid);
+              continue;
+            }
+            const relation = entry["relation"];
+            if (relation !== "parent" && relation !== "supersedes" && relation !== "unknown") {
+              fatal(result, "malformed", "causal_relations relation is invalid", rid);
+              continue;
+            }
+            if (relation === "unknown" || !priorDigests.has(ref)) {
+              result.insufficient_reasons.push(`relation_unknown:${ref}`);
+            }
+          }
+        }
+      }
+    }
+    const digest = receiptDigests[i];
+    if (digest !== null && digest !== undefined) {
+      priorDigests.add(digest);
+    }
+  }
 }
 
 function requiredFieldForPath(path: string, receipts: Receipt[]): string | null {

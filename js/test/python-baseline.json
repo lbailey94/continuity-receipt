@@ -1194,5 +1194,64 @@
   "provisional": [],
   "insufficient": [],
   "errors": []
+ },
+ {
+  "file": "27a_c3_claim_contradiction.json",
+  "expected_verdict": "UNTRUSTED",
+  "expected_code": "claim_contradiction",
+  "verdict": "UNTRUSTED",
+  "codes": [
+   "claim_contradiction"
+  ],
+  "provisional": [],
+  "insufficient": [],
+  "errors": [
+   {
+    "code": "claim_contradiction",
+    "detail": "claim 'egress_payload_contents' marked verified contradicts negative_scope.unchecked",
+    "receipt_id": "urn:uuid:415cfc4b-f324-5558-ac08-dbeeaea8fbe3"
+   }
+  ]
+ },
+ {
+  "file": "27b_unbacked_verification_claim.json",
+  "expected_verdict": "UNTRUSTED",
+  "expected_code": "unbacked_verification_claim",
+  "verdict": "UNTRUSTED",
+  "codes": [
+   "unbacked_verification_claim"
+  ],
+  "provisional": [],
+  "insufficient": [],
+  "errors": [
+   {
+    "code": "unbacked_verification_claim",
+    "detail": "verified claim 'sandbox_policy_enforced' lacks a resolving proof_ref",
+    "receipt_id": "urn:uuid:19374ec5-caca-537e-9137-ec2424db00aa"
+   }
+  ]
+ },
+ {
+  "file": "27c_cross_layer_declared_only.json",
+  "expected_verdict": "TRUSTED",
+  "expected_code": null,
+  "verdict": "TRUSTED",
+  "codes": [],
+  "provisional": [],
+  "insufficient": [],
+  "errors": []
+ },
+ {
+  "file": "27d_relation_unknown_and_disclosed_erasure.json",
+  "expected_verdict": "INSUFFICIENT_EVIDENCE",
+  "expected_code": null,
+  "verdict": "INSUFFICIENT_EVIDENCE",
+  "codes": [],
+  "provisional": [],
+  "insufficient": [
+   "erased_content:receipts[4].body.spec_ref",
+   "relation_unknown:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "errors": []
  }
 ]

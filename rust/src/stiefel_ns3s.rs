@@ -8,11 +8,12 @@
 //! zero-residual unlearning), bounded `NS3S` v1/v2 codecs, and a CPR
 //! revocation-statement bridge (`apply_revocation_statements`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::canon::{canonical_bytes, sha256_prefixed};
 use crate::verify::verify_revocation_statements;
 
 /// Magic header for legacy monolithic `NS3S` v1 sidecars (`NS3S\x01\x00\x00\x00`).
@@ -401,6 +402,7 @@ pub struct StiefelVaultLedger {
     slots: Vec<Option<StiefelInt8Vault>>,
     id_to_slots: HashMap<u64, Vec<usize>>,
     layer_to_slots: HashMap<String, Vec<usize>>,
+    revoked_ids: BTreeSet<u64>,
 }
 
 impl StiefelVaultLedger {
@@ -412,6 +414,11 @@ impl StiefelVaultLedger {
     /// Insert a validated vault into the ledger.
     pub fn push(&mut self, vault: StiefelInt8Vault) -> Result<(), StiefelError> {
         vault.validate()?;
+        if self.revoked_ids.contains(&vault.vault_id) {
+            return Err(StiefelError::VaultInvariant(
+                "cannot insert previously revoked vault_id",
+            ));
+        }
         if let Some(existing_slots) = self.id_to_slots.get(&vault.vault_id) {
             for &idx in existing_slots {
                 if let Some(existing) = &self.slots[idx] {
@@ -447,6 +454,7 @@ impl StiefelVaultLedger {
         for idx in indices {
             self.slots[idx] = None;
         }
+        self.revoked_ids.insert(vault_id);
         true
     }
 
@@ -460,6 +468,62 @@ impl StiefelVaultLedger {
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.id_to_slots.len()
+    }
+
+    /// Returns the number of distinct tombstoned (revoked) `vault_id`s.
+    #[must_use]
+    pub fn revoked_count(&self) -> usize {
+        self.revoked_ids.len()
+    }
+
+    /// Returns the sorted list of distinct tombstoned (revoked) `vault_id`s.
+    #[must_use]
+    pub fn revoked_vault_ids(&self) -> Vec<u64> {
+        self.revoked_ids.iter().copied().collect()
+    }
+
+    /// Compute the deterministic `sha256:<64hex>` Law 7 tombstone ledger digest
+    /// over canonical JSON `{"erasure_count": <revoked_count>, "revoked_vault_ids": [...]}`.
+    #[must_use]
+    pub fn tombstone_ledger_digest(&self) -> String {
+        let payload = json!({
+            "erasure_count": self.revoked_count() as u64,
+            "revoked_vault_ids": self.revoked_vault_ids(),
+        });
+        let bytes = canonical_bytes(&payload)
+            .expect("integer/array tombstone ledger payload always canonicalizes");
+        sha256_prefixed(&bytes)
+    }
+
+    /// Verify a CPR `state.commitment` receipt body against this ledger's Law 7
+    /// erasure count and tombstone digest, failing closed on mismatch or resurrection.
+    pub fn verify_state_commitment_erasure(&self, body: &Value) -> Result<(), StiefelError> {
+        let obj = body.as_object().ok_or(StiefelError::VaultInvariant(
+            "state.commitment body must be a JSON object",
+        ))?;
+        let count = obj
+            .get("erasure_count")
+            .and_then(Value::as_u64)
+            .ok_or(StiefelError::VaultInvariant(
+                "missing or invalid erasure_count in state.commitment",
+            ))?;
+        if count != self.revoked_count() as u64 {
+            return Err(StiefelError::VaultInvariant(
+                "erasure_count mismatch with tombstone ledger",
+            ));
+        }
+        let digest = obj
+            .get("erased_ids_digest")
+            .and_then(Value::as_str)
+            .ok_or(StiefelError::VaultInvariant(
+                "missing or invalid erased_ids_digest in state.commitment",
+            ))?;
+        if digest != self.tombstone_ledger_digest() {
+            return Err(StiefelError::VaultInvariant(
+                "erased_ids_digest mismatch with tombstone ledger",
+            ));
+        }
+        Ok(())
     }
 
     /// Accumulate all active vaults targeting `layer` into `out`.

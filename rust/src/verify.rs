@@ -38,6 +38,7 @@ pub const RECORD_TYPES: [&str; 11] = [
 ];
 
 const ANCHOR_TYPES: [&str; 4] = ["opentimestamps", "public-chain", "scitt", "custom"];
+const OBS_SPECS: [&str; 2] = ["continuity-receipt/0.6", "continuity-receipt/0.7"];
 const PROVENANCE_PREFIXES: [&str; 2] = ["sha256:", "merkle-sha256:"];
 /// 0.4: record types an `agreement.accept` binds.
 const BOUND_TYPES: [&str; 4] = [
@@ -695,6 +696,8 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
         .filter(|value| !value.is_null());
     let mut expected_prev: Option<String> = None;
     let mut type_by_seq: BTreeMap<usize, String> = BTreeMap::new();
+    let mut receipt_digests: Vec<Option<String>> = vec![None; receipts.len()];
+    let mut sig_verified: Vec<bool> = vec![false; receipts.len()];
 
     check_shape(&mut result, bundle_object, receipts, fail_fast);
     if stopped(&result, fail_fast) {
@@ -830,7 +833,10 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
         }
 
         match receipt_digest(record) {
-            Ok(digest) => expected_prev = Some(digest),
+            Ok(digest) => {
+                receipt_digests[index] = Some(digest.clone());
+                expected_prev = Some(digest);
+            }
             Err(error) => {
                 fatal(
                     &mut result,
@@ -915,6 +921,8 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
                     if stopped(&result, fail_fast) {
                         return finish_result(result, options, Some(receipts), eval_valid);
                     }
+                } else {
+                    sig_verified[index] = true;
                 }
             }
             Err(error) => {
@@ -971,6 +979,26 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
         return finish_result(result, options, Some(receipts), eval_valid);
     }
     check_chain_head(&mut result, bundle_object, receipts, options.require_anchor);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    let backed_refs = collect_backed_refs(bundle_object, receipts, &receipt_digests, &sig_verified);
+    check_negative_scope(&mut result, receipts, &backed_refs, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_cross_layer_anchors(
+        &mut result,
+        bundle_object,
+        receipts,
+        options.require_anchor,
+        &backed_refs,
+        fail_fast,
+    );
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
+    check_causal_relations(&mut result, receipts, &receipt_digests, fail_fast);
     if stopped(&result, fail_fast) {
         return finish_result(result, options, Some(receipts), eval_valid);
     }
@@ -2258,6 +2286,536 @@ fn check_chain_head(
     result
         .summary
         .insert("chain_head".to_string(), Value::Object(head_summary));
+}
+
+fn is_obs_spec(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|spec| OBS_SPECS.contains(&spec))
+}
+
+fn collect_backed_refs(
+    bundle: &Map<String, Value>,
+    receipts: &[Value],
+    receipt_digests: &[Option<String>],
+    sig_verified: &[bool],
+) -> BTreeSet<String> {
+    let mut backed = BTreeSet::new();
+    for (index, digest_opt) in receipt_digests.iter().enumerate() {
+        if sig_verified.get(index).copied().unwrap_or(false) {
+            if let Some(digest) = digest_opt {
+                backed.insert(digest.clone());
+            }
+        }
+    }
+    if let Some(anchors) = bundle.get("anchors").and_then(Value::as_array) {
+        for anchor in anchors {
+            let Some(anchor_obj) = anchor.as_object() else {
+                continue;
+            };
+            let target = anchor_obj.get("target");
+            let Some(target_receipt) = find_receipt_by_id(receipts, target) else {
+                continue;
+            };
+            let Ok(digest) = receipt_digest(target_receipt) else {
+                continue;
+            };
+            let hash_matches = anchor_obj
+                .get("hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h == digest);
+            let meta_ok = anchor_obj
+                .get("anchor")
+                .and_then(Value::as_object)
+                .is_some_and(|meta| {
+                    !meta.is_empty()
+                        && meta
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| ANCHOR_TYPES.contains(&name))
+                });
+            if hash_matches && meta_ok {
+                backed.insert(digest);
+            }
+        }
+    }
+    backed
+}
+
+fn check_negative_scope(
+    result: &mut VerifyResult,
+    receipts: &[Value],
+    backed_refs: &BTreeSet<String>,
+    fail_fast: bool,
+) {
+    let mut all_unchecked_items: BTreeSet<String> = BTreeSet::new();
+
+    for receipt in receipts.iter().filter_map(Value::as_object) {
+        if !is_obs_spec(receipt.get("spec")) {
+            continue;
+        }
+        let Some(body) = receipt.get("body").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(neg_val) = body.get("negative_scope").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let rid = receipt.get("receipt_id");
+        let Some(neg) = neg_val.as_object() else {
+            fatal(result, "malformed", "negative_scope must be an object", rid);
+            if stopped(result, fail_fast) {
+                return;
+            }
+            continue;
+        };
+        if let Some(unchecked_val) = neg.get("unchecked").filter(|v| !v.is_null()) {
+            let Some(unchecked) = unchecked_val.as_array() else {
+                fatal(
+                    result,
+                    "malformed",
+                    "negative_scope.unchecked must be a list",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            };
+            for entry_val in unchecked {
+                let Some(entry) = entry_val.as_object() else {
+                    fatal(
+                        result,
+                        "malformed",
+                        "negative_scope.unchecked entry must be an object",
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                    continue;
+                };
+                let Some(item) = entry.get("item").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    fatal(
+                        result,
+                        "malformed",
+                        "negative_scope.unchecked item must be nonempty text",
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                    continue;
+                };
+                let status = entry.get("status").and_then(Value::as_str);
+                if matches!(status, Some("verified" | "proof_attached" | "confirmed")) {
+                    fatal(
+                        result,
+                        "claim_contradiction",
+                        format!("unchecked item {item:?} cannot have status {status:?}"),
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                    continue;
+                }
+                if !matches!(status, Some("unchecked" | "unobservable" | "disclosed_erased")) {
+                    fatal(
+                        result,
+                        "malformed",
+                        format!("negative_scope.unchecked status is invalid for {item:?}"),
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                    continue;
+                }
+                if entry
+                    .get("reason")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    fatal(
+                        result,
+                        "malformed",
+                        format!("negative_scope.unchecked reason must be a string for {item:?}"),
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                    continue;
+                }
+                all_unchecked_items.insert(item.to_string());
+            }
+        }
+    }
+
+    for receipt in receipts.iter().filter_map(Value::as_object) {
+        if !is_obs_spec(receipt.get("spec")) {
+            continue;
+        }
+        let Some(body) = receipt.get("body").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(neg) = body.get("negative_scope").and_then(Value::as_object) else {
+            continue;
+        };
+        let rid = receipt.get("receipt_id");
+        let Some(claims_val) = neg.get("claims").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(claims) = claims_val.as_array() else {
+            fatal(
+                result,
+                "malformed",
+                "negative_scope.claims must be a list",
+                rid,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+            continue;
+        };
+        for entry_val in claims {
+            let Some(entry) = entry_val.as_object() else {
+                fatal(
+                    result,
+                    "malformed",
+                    "negative_scope.claims entry must be an object",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            };
+            let Some(item) = entry.get("item").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                fatal(
+                    result,
+                    "malformed",
+                    "negative_scope.claims item must be nonempty text",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            };
+            let status = entry.get("status").and_then(Value::as_str);
+            if !matches!(status, Some("verified" | "unverified")) {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("negative_scope.claims status is invalid for {item:?}"),
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            }
+            let proof_ref_val = entry.get("proof_ref").filter(|v| !v.is_null());
+            if proof_ref_val.is_some_and(|v| !v.is_string()) {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("negative_scope.claims proof_ref must be a string for {item:?}"),
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            }
+            if status == Some("verified") {
+                if all_unchecked_items.contains(item) {
+                    fatal(
+                        result,
+                        "claim_contradiction",
+                        format!("claim {item:?} marked verified contradicts negative_scope.unchecked"),
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return;
+                    }
+                } else {
+                    let backed = proof_ref_val
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|s| backed_refs.contains(s));
+                    if !backed {
+                        fatal(
+                            result,
+                            "unbacked_verification_claim",
+                            format!("verified claim {item:?} lacks a resolving proof_ref"),
+                            rid,
+                        );
+                        if stopped(result, fail_fast) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !all_unchecked_items.is_empty() {
+        result.summary.insert(
+            "unobservable_claims".to_string(),
+            Value::Array(all_unchecked_items.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn check_cross_layer_anchors(
+    result: &mut VerifyResult,
+    bundle: &Map<String, Value>,
+    receipts: &[Value],
+    require_anchor: bool,
+    backed_refs: &BTreeSet<String>,
+    fail_fast: bool,
+) {
+    let mut unobservable_anchors: Vec<String> = Vec::new();
+
+    let mut check_entries = |entries_val: &Value, rid: Option<&Value>| -> bool {
+        let Some(entries) = entries_val.as_array() else {
+            fatal(
+                result,
+                "anchor_invalid",
+                "cross_layer_anchors must be a list",
+                rid,
+            );
+            return !stopped(result, fail_fast);
+        };
+        for entry_val in entries {
+            let Some(entry) = entry_val.as_object() else {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors entry must be an object",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            };
+            let Some(layer) = entry.get("layer").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors layer must be nonempty text",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            };
+            if entry
+                .get("anchor_type")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors anchor_type must be nonempty text",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            }
+            if !prefixed_hex(entry.get("reference"), "sha256:") {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors reference must be a sha256 digest",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            }
+            let reference = entry
+                .get("reference")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let binding_mode = entry.get("binding_mode").and_then(Value::as_str);
+            if !matches!(
+                binding_mode,
+                Some("declared_only" | "proof_attached" | "verifier_receipt_bound")
+            ) {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors binding_mode is invalid",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            }
+            let proof_ref_val = entry.get("proof_ref").filter(|v| !v.is_null());
+            if proof_ref_val.is_some_and(|v| !v.is_string()) {
+                fatal(
+                    result,
+                    "anchor_invalid",
+                    "cross_layer_anchors proof_ref must be a string",
+                    rid,
+                );
+                if stopped(result, fail_fast) {
+                    return false;
+                }
+                continue;
+            }
+            if binding_mode == Some("declared_only") {
+                let tag = format!("{layer}:{reference}");
+                if !unobservable_anchors.contains(&tag) {
+                    unobservable_anchors.push(tag);
+                }
+                if require_anchor {
+                    result
+                        .provisional_reasons
+                        .push(format!("cross_layer_anchor_unverified:{layer}:{reference}"));
+                }
+            } else {
+                let backed = proof_ref_val
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|s| backed_refs.contains(s));
+                if !backed {
+                    fatal(
+                        result,
+                        "unbacked_verification_claim",
+                        format!(
+                            "cross_layer_anchors {layer}:{reference} with {} lacks a resolving proof_ref",
+                            binding_mode.unwrap_or_default()
+                        ),
+                        rid,
+                    );
+                    if stopped(result, fail_fast) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    if is_obs_spec(bundle.get("spec")) {
+        if let Some(entries_val) = bundle.get("cross_layer_anchors").filter(|v| !v.is_null()) {
+            if !check_entries(entries_val, None) {
+                return;
+            }
+        }
+    }
+
+    for receipt in receipts.iter().filter_map(Value::as_object) {
+        if !is_obs_spec(receipt.get("spec")) {
+            continue;
+        }
+        let Some(body) = receipt.get("body").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(entries_val) = body.get("cross_layer_anchors").filter(|v| !v.is_null()) {
+            if !check_entries(entries_val, receipt.get("receipt_id")) {
+                return;
+            }
+        }
+    }
+
+    if !unobservable_anchors.is_empty() {
+        result.summary.insert(
+            "unobservable_anchors".to_string(),
+            Value::Array(unobservable_anchors.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn check_causal_relations(
+    result: &mut VerifyResult,
+    receipts: &[Value],
+    receipt_digests: &[Option<String>],
+    fail_fast: bool,
+) {
+    let mut prior_digests: BTreeSet<String> = BTreeSet::new();
+    for (index, receipt_val) in receipts.iter().enumerate() {
+        let Some(receipt) = receipt_val.as_object() else {
+            continue;
+        };
+        let rid = receipt.get("receipt_id");
+        if is_obs_spec(receipt.get("spec")) {
+            if let Some(body) = receipt.get("body").and_then(Value::as_object) {
+                if let Some(relations_val) = body.get("causal_relations").filter(|v| !v.is_null()) {
+                    let Some(relations) = relations_val.as_array() else {
+                        fatal(result, "malformed", "causal_relations must be a list", rid);
+                        if stopped(result, fail_fast) {
+                            return;
+                        }
+                        continue;
+                    };
+                    for entry_val in relations {
+                        let Some(entry) = entry_val.as_object() else {
+                            fatal(
+                                result,
+                                "malformed",
+                                "causal_relations entry must be an object",
+                                rid,
+                            );
+                            if stopped(result, fail_fast) {
+                                return;
+                            }
+                            continue;
+                        };
+                        if !prefixed_hex(entry.get("ref"), "sha256:") {
+                            fatal(
+                                result,
+                                "malformed",
+                                "causal_relations ref must be a sha256 digest",
+                                rid,
+                            );
+                            if stopped(result, fail_fast) {
+                                return;
+                            }
+                            continue;
+                        }
+                        let reference = entry
+                            .get("ref")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let relation = entry.get("relation").and_then(Value::as_str);
+                        if !matches!(relation, Some("parent" | "supersedes" | "unknown")) {
+                            fatal(
+                                result,
+                                "malformed",
+                                "causal_relations relation is invalid",
+                                rid,
+                            );
+                            if stopped(result, fail_fast) {
+                                return;
+                            }
+                            continue;
+                        }
+                        if relation == Some("unknown") || !prior_digests.contains(reference) {
+                            result
+                                .insufficient_reasons
+                                .push(format!("relation_unknown:{reference}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Some(digest)) = receipt_digests.get(index) {
+            prior_digests.insert(digest.clone());
+        }
+    }
 }
 
 /// Last-receipt-wins lookup by `receipt_id`, mirroring the Python dict build.

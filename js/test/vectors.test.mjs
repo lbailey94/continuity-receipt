@@ -50,3 +50,38 @@ test("unsupported spec is refused", async () => {
   assert.equal(result.verdict, "UNTRUSTED");
   assert.ok(result.codes().includes("version_unsupported"));
 });
+
+test("truthful observability 27a-27d semantics match Python and Rust", async () => {
+  const v27c = parseStrictJson(
+    await readFile(path.join(vectorsDir, "27c_cross_layer_declared_only.json")),
+  );
+  const resDefault = await verifyBundle(v27c, { requireAnchor: false });
+  assert.equal(resDefault.verdict, "TRUSTED");
+  assert.deepEqual(resDefault.summary.unobservable_anchors, [
+    `stiefel_ns3s:sha256:${"a".repeat(64)}`,
+  ]);
+
+  const resStrict = await verifyBundle(v27c, { requireAnchor: true });
+  assert.equal(resStrict.verdict, "PROVISIONAL");
+  assert.ok(
+    resStrict.provisional_reasons.includes(
+      `cross_layer_anchor_unverified:stiefel_ns3s:sha256:${"a".repeat(64)}`,
+    ),
+  );
+
+  const v27d = parseStrictJson(
+    await readFile(path.join(vectorsDir, "27d_relation_unknown_and_disclosed_erasure.json")),
+  );
+  const res27d = await verifyBundle(v27d);
+  assert.equal(res27d.verdict, "INSUFFICIENT_EVIDENCE");
+  assert.ok(res27d.insufficient_reasons.some((r) => r.startsWith("erased_content:")));
+  assert.ok(res27d.insufficient_reasons.includes(`relation_unknown:sha256:${"b".repeat(64)}`));
+
+  const v27b = parseStrictJson(
+    await readFile(path.join(vectorsDir, "27b_unbacked_verification_claim.json")),
+  );
+  const res27b = await verifyBundle(v27b);
+  assert.equal(res27b.verdict, "UNTRUSTED");
+  assert.deepEqual(res27b.codes(), ["unbacked_verification_claim"]);
+  assert.deepEqual(res27b.summary.unobservable_claims, ["kernel_syscall_trace"]);
+});

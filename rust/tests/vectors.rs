@@ -237,3 +237,52 @@ fn canonicalization_pins_the_subset() {
     assert!(canonical_bytes(&serde_json::json!({"amount": 1.5})).is_err());
     assert!(commit_field("zz", &serde_json::json!(1)).is_err());
 }
+
+#[test]
+fn truthful_observability_semantics_match_python() {
+    let vectors = repo_root().join("vectors");
+
+    // 27c with require_anchor=false -> TRUSTED + summary.unobservable_anchors
+    let v27c = read_json(&vectors.join("27c_cross_layer_declared_only.json"));
+    let res_default = verify_bundle(&v27c, false);
+    assert_eq!(res_default.verdict(), "TRUSTED");
+    assert_eq!(
+        res_default.summary.get("unobservable_anchors"),
+        Some(&serde_json::json!([format!("stiefel_ns3s:sha256:{}", "a".repeat(64))]))
+    );
+
+    // 27c with require_anchor=true -> PROVISIONAL + cross_layer_anchor_unverified:...
+    let res_strict = verify_bundle(&v27c, true);
+    assert_eq!(res_strict.verdict(), "PROVISIONAL");
+    assert!(
+        res_strict
+            .provisional_reasons
+            .iter()
+            .any(|r| r == &format!("cross_layer_anchor_unverified:stiefel_ns3s:sha256:{}", "a".repeat(64))),
+        "{:?}",
+        res_strict.provisional_reasons
+    );
+
+    // 27d -> INSUFFICIENT_EVIDENCE with both erased_content:... and relation_unknown:...
+    let v27d = read_json(&vectors.join("27d_relation_unknown_and_disclosed_erasure.json"));
+    let res_27d = verify_bundle(&v27d, false);
+    assert_eq!(res_27d.verdict(), "INSUFFICIENT_EVIDENCE");
+    assert!(res_27d
+        .insufficient_reasons
+        .iter()
+        .any(|r| r.starts_with("erased_content:")));
+    assert!(res_27d
+        .insufficient_reasons
+        .iter()
+        .any(|r| r == &format!("relation_unknown:sha256:{}", "b".repeat(64))));
+
+    // 27b -> summary.unobservable_claims still recorded even though claim failed
+    let v27b = read_json(&vectors.join("27b_unbacked_verification_claim.json"));
+    let res_27b = verify_bundle(&v27b, false);
+    assert_eq!(res_27b.verdict(), "UNTRUSTED");
+    assert_eq!(res_27b.codes(), vec!["unbacked_verification_claim"]);
+    assert_eq!(
+        res_27b.summary.get("unobservable_claims"),
+        Some(&serde_json::json!(["kernel_syscall_trace"]))
+    );
+}

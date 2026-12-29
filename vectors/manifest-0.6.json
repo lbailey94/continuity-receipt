@@ -219,6 +219,50 @@
       "pacmi_score": "8/10",
       "note": "0.6 PACMI in-store baseline: no off-store anchor (T09/T10 vulnerable, 8/10)",
       "schema_valid": true
+    },
+    {
+      "file": "27a_c3_claim_contradiction.json",
+      "expected_verdict": "UNTRUSTED",
+      "expected_code": "claim_contradiction",
+      "primary_code": "claim_contradiction",
+      "expected_codes": [
+        "claim_contradiction"
+      ],
+      "require_anchor": false,
+      "note": "0.6 C-3 contradiction refusal: verified claim contradicts negative_scope.unchecked",
+      "schema_valid": true
+    },
+    {
+      "file": "27b_unbacked_verification_claim.json",
+      "expected_verdict": "UNTRUSTED",
+      "expected_code": "unbacked_verification_claim",
+      "primary_code": "unbacked_verification_claim",
+      "expected_codes": [
+        "unbacked_verification_claim"
+      ],
+      "require_anchor": false,
+      "note": "0.6 refuses verified claim whose proof_ref does not resolve in bundle",
+      "schema_valid": true
+    },
+    {
+      "file": "27c_cross_layer_declared_only.json",
+      "expected_verdict": "TRUSTED",
+      "expected_code": null,
+      "primary_code": null,
+      "expected_codes": [],
+      "require_anchor": false,
+      "note": "0.6 cross_layer_anchors with declared_only records summary.unobservable_anchors",
+      "schema_valid": true
+    },
+    {
+      "file": "27d_relation_unknown_and_disclosed_erasure.json",
+      "expected_verdict": "INSUFFICIENT_EVIDENCE",
+      "expected_code": null,
+      "primary_code": null,
+      "expected_codes": [],
+      "require_anchor": false,
+      "note": "0.6 causal_relations unknown and disclosed erasure both yield INSUFFICIENT_EVIDENCE",
+      "schema_valid": true
     }
   ]
 }

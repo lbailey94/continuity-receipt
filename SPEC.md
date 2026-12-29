@@ -291,7 +291,7 @@ it does not recompute the referenced store state, count, `head_digest`, or
 
 ## 7. Verification algorithm and semantics
 
-The verifier executes **12 deterministic stages** in fixed order. By default
+The verifier executes **15 deterministic stages** in fixed order. By default
 (**exhaustive audit mode**, `fail_fast=false`), every stage runs to completion
 and appends failures to `errors[]` in deterministic stage and index order; the
 verdict is `UNTRUSTED` if `errors` is non-empty, else `INSUFFICIENT_EVIDENCE` if
@@ -378,10 +378,29 @@ is non-empty, else `TRUSTED`.
     `receipt_id`, and `digest` against the final receipt (`head_mismatch`),
     and validate optional `chain_head.anchored` (`head_anchor_invalid`, or
     `head_anchor_missing` in `provisional_reasons` under `require_anchor`).
+13. **Negative scope & contradiction gating (0.6/0.7):** optional
+    `body.negative_scope` (`unchecked[]`, `claims[]`). Rejects `unchecked`
+    entries asserting verified status or `claims` marked `verified` whose
+    `item` also appears in `unchecked` (`claim_contradiction`); requires any
+    `verified` claim's `proof_ref` to resolve to a verified receipt digest or
+    `anchors[].hash` with non-empty `anchor` metadata
+    (`unbacked_verification_claim`); records valid `unchecked` items in
+    `summary.unobservable_claims`.
+14. **Cross-layer anchors (0.6/0.7):** optional `cross_layer_anchors[]` on
+    bundle or receipt `body` (`anchor_invalid` on malformed entries).
+    `binding_mode == "declared_only"` records `summary.unobservable_anchors`
+    (and `cross_layer_anchor_unverified:<layer>:<ref>` under `require_anchor`);
+    `proof_attached` and `verifier_receipt_bound` require a resolving
+    `proof_ref` (`unbacked_verification_claim`).
+15. **Causal relations (0.6/0.7):** optional `body.causal_relations[]`
+    (`malformed` on invalid entries). Any entry with `relation == "unknown"`
+    or `relation` in `("parent", "supersedes")` referencing a digest absent
+    from prior receipts appends `relation_unknown:<ref>` to
+    `insufficient_reasons`.
 
 ### Audit modes, `eval_time`, and multi-code manifests
 
-- **Exhaustive mode (`fail_fast=false`, default):** runs all 12 stages and
+- **Exhaustive mode (`fail_fast=false`, default):** runs all 15 stages and
   emits the complete ordered multiset of error codes in `errors[]`; `"fail_fast"`
   is omitted from `summary`.
 - **Fail-fast mode (`fail_fast=true`, CLI `--fail-fast`):** stops immediately
@@ -401,7 +420,7 @@ is non-empty, else `TRUSTED`.
   `manifest-0.6.json`) retains `expected_code` and adds `primary_code` (equal
   to `expected_code`, the first error emitted in stage order / fail-fast) and
   `expected_codes` (the exact ordered multiset emitted in exhaustive mode; `[]`
-  for non-`UNTRUSTED`). Across the 80-vector corpus, 7 vectors emit multiple
+  for non-`UNTRUSTED`). Across the 84-vector corpus, 7 vectors emit multiple
   ordered codes:
   - `03_tampered_body.json`: `["bad_signature", "chain_break"]`
   - `14a_revoked_key.json`: `["key_revoked", "key_revoked", "key_revoked", "key_revoked"]` (4 receipts)
@@ -430,10 +449,12 @@ Error codes: `malformed`, `unknown_type`, `bad_signature`, `chain_break`,
 errors; `agreement_unreferenced` and `missing_agreement_ref` are PROVISIONAL
 reasons). 0.5 adds no new error codes; its vocabulary and shape failures are
 reported as `malformed`. The 0.6 candidate adds `authority_before_grant`,
-`authority_agent_mismatch`, `authority_expired`, `head_mismatch`, and
-`head_anchor_invalid` (`missing_authority` is an insufficient-evidence reason;
-`authority_unreferenced` and `head_anchor_missing` are PROVISIONAL reasons;
-`schema/continuity-receipt-0.6.schema.json`, `CONFORMANCE_TABLE.md` §G).
+`authority_agent_mismatch`, `authority_expired`, `head_mismatch`,
+`head_anchor_invalid`, `claim_contradiction`, and
+`unbacked_verification_claim` (`missing_authority` and `relation_unknown` are
+insufficient-evidence reasons; `authority_unreferenced`,
+`head_anchor_missing`, and `cross_layer_anchor_unverified` are PROVISIONAL
+reasons; `schema/continuity-receipt-0.6.schema.json`, `CONFORMANCE_TABLE.md` §G).
 
 ## 8. Interop mapping (informative)
 

@@ -17,10 +17,10 @@ experimental development candidate, not a published spec
 rather than guessed at. Each receipt carries its own `spec` and is verified
 under that version's rules; mixed-version bundles are legal (SPEC §10).
 
-## Checks, in deterministic 12-stage order (exhaustive audit mode vs `--fail-fast`)
+## Checks, in deterministic 15-stage order (exhaustive audit mode vs `--fail-fast`)
 
 Both reference verifiers (`continuity_receipt/verify.py` and `rust/src/verify.rs`)
-execute the following **12 stages** in fixed sequence. In default exhaustive
+execute the following **15 stages** in fixed sequence. In default exhaustive
 audit mode (`fail_fast=false`), every stage runs and appends failures to
 `errors[]` in deterministic stage/index order (`expected_codes`). In
 `--fail-fast` mode (`fail_fast=true`), verification aborts on the first fatal
@@ -72,6 +72,24 @@ error (`len(errors) == 1`, equal to `primary_code` / `expected_code`), records
 12. **Chain head (0.6)** — optional bundle-level `chain_head` sequence,
     receipt ID, and digest commitment (`head_mismatch`), plus optional
     `anchored` validation (`head_anchor_invalid` / `head_anchor_missing`).
+13. **Negative scope & contradiction gating (0.6/0.7)** — optional
+    `body.negative_scope` (`unchecked[]`, `claims[]`). Rejects
+    `unchecked` entries asserting verified statuses or `claims` marked
+    `verified` that contradict `unchecked` (`claim_contradiction`), and
+    requires resolving `proof_ref` against a verified receipt digest or
+    `anchors[].hash` with non-empty `anchor` metadata
+    (`unbacked_verification_claim`). Records valid `unchecked` items in
+    `summary.unobservable_claims`.
+14. **Cross-layer anchors (0.6/0.7)** — optional `cross_layer_anchors[]` on
+    bundle or receipt `body` (`anchor_invalid` on malformed entries).
+    `binding_mode == "declared_only"` records `summary.unobservable_anchors`
+    (and `cross_layer_anchor_unverified:<layer>:<ref>` under
+    `--require-anchor`); `proof_attached` / `verifier_receipt_bound` require a
+    resolving `proof_ref` (`unbacked_verification_claim`).
+15. **Causal relations (0.6/0.7)** — optional `body.causal_relations[]`
+    (`malformed` on invalid shape). Emits `relation_unknown:<ref>`
+    (`INSUFFICIENT_EVIDENCE`) when `relation == "unknown"` or when a
+    `parent`/`supersedes` ref is absent from prior receipt digests.
 
 ### Snapshot replay (`--eval-time`) and multi-code vectors
 
@@ -152,16 +170,18 @@ contract in the service docs (`api.whitemagic.dev/docs`).
 `agreement_before_accept`, `agreement_issuer_mismatch`, `too_many_receipts`,
 `nesting_too_deep`, `bundle_too_large`. The 0.6 candidate adds
 `authority_before_grant`, `authority_agent_mismatch`, `authority_expired`,
-`head_mismatch`, and `head_anchor_invalid`.
+`head_mismatch`, `head_anchor_invalid`, `claim_contradiction`, and
+`unbacked_verification_claim`.
 
 **PROVISIONAL reasons (bundle):** `anchor_missing`,
 `redacted_without_disclosure:<path>`, `agreement_unreferenced:<path>`,
 `missing_agreement_ref:<path>`. The 0.6 candidate adds
-`authority_unreferenced:<path>` and `head_anchor_missing`.
+`authority_unreferenced:<path>`, `head_anchor_missing`, and
+`cross_layer_anchor_unverified:<layer>:<ref>`.
 **INSUFFICIENT_EVIDENCE reasons (bundle):** `erased_content:<path>`,
 `missing_offer:<receipt_id>`, `missing_agreement:<receipt_id>`,
 `after_eval_time:<receipt_id>` (under `--eval-time`). The 0.6
-candidate adds `missing_authority:<receipt_id>`.
+candidate adds `missing_authority:<receipt_id>` and `relation_unknown:<ref>`.
 
 **Revocation lists (CLI):** `bad_revocations_document`,
 `revocations_unreachable`, `revocations_insecure_url`,

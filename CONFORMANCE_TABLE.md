@@ -33,7 +33,7 @@ generates the malformed-input corpus in both implementations.
 | Ed25519 over canonical view minus `sig`; `did:key` resolution | 0.1–0.5 | `verify_bundle` (sig block) | `verify_bundle` | 01 | 03 | |
 | Input boundaries: ≤10,000 receipts; nesting ≤64; ≤8 MiB (CLI) | 0.1–0.5 | `verify_bundle`, `main` | `verify_bundle`, CLI | 01 | probe `boundary.*`; unit `test_oversized_file_is_structured` | limits are refusal guards, not verdicts about the task |
 | Mixed-version bundles: bundle `spec` names the envelope; each receipt verified under its own spec; members a version does not define are ignored | 0.1–0.5 | `verify_bundle` (per-receipt gates) | `verify_bundle` | 18 | — | deliberate: published 0.1–0.4 bundles keep their old judgement |
-| Deterministic 12-stage `errors[]` ordering (`expected_codes` ordered multiset) vs `--fail-fast` (`primary_code` / `expected_code`) | 0.1–0.6 | `verify_bundle(..., fail_fast=...)` | `verify_bundle_with_options` | 01 | 7 multi-code vectors (`03`, `14a` x4, `17b`, `22f`, `24c` x2, `24e` x2, `24g`) | exhaustive mode omits `summary.fail_fast`; `fail_fast=true` sets `summary.fail_fast=true` and stops on `errors[0]` |
+| Deterministic 15-stage `errors[]` ordering (`expected_codes` ordered multiset) vs `--fail-fast` (`primary_code` / `expected_code`) | 0.1–0.6 | `verify_bundle(..., fail_fast=...)` | `verify_bundle_with_options` | 01 | 7 multi-code vectors (`03`, `14a` x4, `17b`, `22f`, `24c` x2, `24e` x2, `24g`) | exhaustive mode omits `summary.fail_fast`; `fail_fast=true` sets `summary.fail_fast=true` and stops on `errors[0]` |
 | Snapshot replay (`--eval-time <RFC3339-UTC>`): validate timestamp, filter `revoked_at <= eval_time` (all signatures checked fail-closed), `issued_at > eval_time` → `after_eval_time:<rid>` | 0.1–0.6 | `verify_bundle(..., eval_time=...)` | `verify_bundle_with_options` | `test_wd3_audit_and_phi.py` | `wd3_parity.rs` | records `summary.evaluation` (`eval_time`, plus `revocations_applied` / `revocations_total` when revocations checked) |
 
 ## B. Cross-record and evidence rules
@@ -115,7 +115,7 @@ cargo test --manifest-path rust/Cargo.toml          # second implementation
 The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 `vectors/manifest.json` remains 40 cases for the hosted conformance referee.
 
-## G. Spec 0.6 development candidate — chain_head
+## G. Spec 0.6 development candidate — `chain_head`, truthful observability, and contradiction gating
 
 | Rule | Python | Rust | Positive | Negative | Limit |
 |---|---|---|---|---|---|
@@ -123,6 +123,10 @@ The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 | `chain_head.anchored` reuses the anchor type vocabulary and requires a `proof_ref` | `_check_chain_head` | `check_chain_head` | 25f | 25e | Proof verification is the companion tool's job. |
 | `--require-anchor` with a head present but unanchored adds `head_anchor_missing` (PROVISIONAL) | `_check_chain_head` | `check_chain_head` | 25d | — | Anchoring the head is recommended, not required, in the base spec. |
 | Whole-shape pass rejects a non-object `chain_head` as `malformed` | `_check_shape` | `check_shape` | 25a | unit test (`test_head_shape_refused`) | — |
+| `negative_scope` (`unchecked[]`, `claims[]`): contradiction refusal (`claim_contradiction`), `proof_ref` backing (`unbacked_verification_claim`), and `summary.unobservable_claims` | `_check_negative_scope` | `check_negative_scope` | unit (`test_negative_scope_unchecked_status_verified_refused_and_summary_recorded`) | 27a, 27b | Also enforced in TypeScript (`checkNegativeScope`); valid `unchecked` items populate sorted `summary.unobservable_claims`. |
+| `cross_layer_anchors`: `declared_only` emits `summary.unobservable_anchors` (and `cross_layer_anchor_unverified:<layer>:<ref>` under `--require-anchor`); bound modes require resolving `proof_ref` | `_check_cross_layer_anchors` | `check_cross_layer_anchors` | 27c | unit (`test_cross_layer_proof_attached_and_invalid_shapes`) | Also enforced in TypeScript (`checkCrossLayerAnchors`). |
+| `causal_relations`: `"unknown"` or unresolved `parent`/`supersedes` ref emits `relation_unknown:<ref>` (`INSUFFICIENT_EVIDENCE`) | `_check_causal_relations` | `check_causal_relations` | unit (`test_causal_relations_future_ref_is_insufficient`) | 27d | Also enforced in TypeScript (`checkCausalRelations`); never falls through to `TRUSTED`. |
+| PACMI truthful T09/T10 & Law 7 `.ns3s` tombstone digest binding (`tombstone_ledger_digest`, `verify_state_commitment_erasure`) | `pacmi.evaluate_pacmi` | `StiefelVaultLedger::verify_state_commitment_erasure` | `tests/test_pacmi.py` | `rust/tests/stiefel_ns3s.rs` | In-bundle off-store declarations emit `UNOBSERVABLE` / `unobservable` unless backed by verified SCITT, OTS, or signed verification receipt proof. |
 
 ## H. Python experimental local receiver (implementation behavior only)
 

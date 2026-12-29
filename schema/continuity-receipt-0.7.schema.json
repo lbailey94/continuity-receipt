@@ -90,6 +90,12 @@
         }
       },
       "additionalProperties": false
+    },
+    "cross_layer_anchors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cross_layer_anchor"
+      }
     }
   },
   "additionalProperties": true,
@@ -580,6 +586,44 @@
                   "continuity-receipt/0.6",
                   "continuity-receipt/0.7"
                 ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "spec": {
+                "enum": [
+                  "continuity-receipt/0.6",
+                  "continuity-receipt/0.7"
+                ]
+              }
+            },
+            "required": [
+              "spec"
+            ]
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "properties": {
+                  "negative_scope": {
+                    "$ref": "#/$defs/negative_scope"
+                  },
+                  "cross_layer_anchors": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/cross_layer_anchor"
+                    }
+                  },
+                  "causal_relations": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/causal_relation"
+                    }
+                  }
+                }
               }
             }
           }
@@ -1169,8 +1213,137 @@
         "gate_ref": {
           "type": "string",
           "minLength": 1
+        },
+        "negative_scope": {
+          "$ref": "#/$defs/negative_scope"
+        },
+        "cross_layer_anchors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cross_layer_anchor"
+          }
+        },
+        "causal_relations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/causal_relation"
+          }
         }
       }
+    },
+    "negative_scope": {
+      "type": "object",
+      "properties": {
+        "unchecked": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "item",
+              "status"
+            ],
+            "properties": {
+              "item": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [
+                  "unchecked",
+                  "unobservable",
+                  "disclosed_erased"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "item",
+              "status"
+            ],
+            "properties": {
+              "item": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [
+                  "verified",
+                  "unverified"
+                ]
+              },
+              "proof_ref": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "cross_layer_anchor": {
+      "type": "object",
+      "required": [
+        "layer",
+        "anchor_type",
+        "reference",
+        "binding_mode"
+      ],
+      "properties": {
+        "layer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "binding_mode": {
+          "enum": [
+            "declared_only",
+            "proof_attached",
+            "verifier_receipt_bound"
+          ]
+        },
+        "proof_ref": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "causal_relation": {
+      "type": "object",
+      "required": [
+        "ref",
+        "relation"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "relation": {
+          "enum": [
+            "parent",
+            "supersedes",
+            "unknown"
+          ]
+        }
+      },
+      "additionalProperties": true
     }
   }
 }

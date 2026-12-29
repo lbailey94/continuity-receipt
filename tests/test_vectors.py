@@ -86,6 +86,103 @@ class TestChainHead(unittest.TestCase):
         self.assertIn("malformed", result.codes())
 
 
+class TestTruthfulObservability(unittest.TestCase):
+    """0.6 negative_scope, cross_layer_anchors, and causal_relations checks."""
+
+    def _resign(self, bundle: dict) -> dict:
+        did, key = keys.generate(keys.deterministic_seed("truthful-obs-06-vector-key"))
+        prev = None
+        for idx, r in enumerate(bundle["receipts"]):
+            r["seq"] = idx
+            r["prev"] = prev
+            unsigned = {k: v for k, v in r.items() if k != "sig"}
+            r["sig"] = records.sign_receipt(unsigned, key, did)["sig"]
+            prev = receipt_digest(r)
+        return bundle
+
+    def test_27c_require_anchor_marks_declared_only_provisional(self):
+        bundle = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        default_res = verify_bundle(bundle, require_anchor=False)
+        self.assertEqual(default_res.verdict, "TRUSTED")
+        self.assertEqual(
+            default_res.summary.get("unobservable_anchors"),
+            ["stiefel_ns3s:sha256:" + "a" * 64],
+        )
+
+        strict_res = verify_bundle(bundle, require_anchor=True)
+        self.assertEqual(strict_res.verdict, "PROVISIONAL")
+        self.assertIn(
+            "cross_layer_anchor_unverified:stiefel_ns3s:sha256:" + "a" * 64,
+            strict_res.provisional_reasons,
+        )
+
+    def test_27d_emits_both_erased_content_and_relation_unknown(self):
+        bundle = json.loads(
+            (VECTORS / "27d_relation_unknown_and_disclosed_erasure.json").read_text(encoding="utf-8")
+        )
+        res = verify_bundle(bundle)
+        self.assertEqual(res.verdict, "INSUFFICIENT_EVIDENCE")
+        self.assertTrue(any(r.startswith("erased_content:") for r in res.insufficient_reasons))
+        self.assertIn("relation_unknown:sha256:" + "b" * 64, res.insufficient_reasons)
+
+    def test_negative_scope_unchecked_status_verified_refused_and_summary_recorded(self):
+        bundle = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        bundle.pop("cross_layer_anchors", None)
+        bundle["receipts"][3]["body"]["negative_scope"] = {
+            "unchecked": [{"item": "net_egress_body", "status": "unobservable"}],
+            "claims": [{"item": "pass_verified", "status": "verified", "proof_ref": receipt_digest(bundle["receipts"][0])}],
+        }
+        self._resign(bundle)
+        ok_res = verify_bundle(bundle)
+        self.assertEqual(ok_res.verdict, "TRUSTED")
+        self.assertEqual(ok_res.summary.get("unobservable_claims"), ["net_egress_body"])
+
+        # Setting unchecked status to verified triggers claim_contradiction
+        bundle["receipts"][3]["body"]["negative_scope"]["unchecked"][0]["status"] = "verified"
+        self._resign(bundle)
+        bad_res = verify_bundle(bundle)
+        self.assertEqual(bad_res.verdict, "UNTRUSTED")
+        self.assertEqual(bad_res.codes(), ["claim_contradiction"])
+
+    def test_cross_layer_proof_attached_and_invalid_shapes(self):
+        bundle = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        r0_digest = receipt_digest(bundle["receipts"][0])
+        bundle["cross_layer_anchors"] = [
+            {
+                "layer": "scitt",
+                "anchor_type": "cose_vdp",
+                "reference": r0_digest,
+                "binding_mode": "proof_attached",
+                "proof_ref": r0_digest,
+            }
+        ]
+        ok_res = verify_bundle(bundle)
+        self.assertEqual(ok_res.verdict, "TRUSTED")
+        self.assertNotIn("unobservable_anchors", ok_res.summary)
+
+        bundle["cross_layer_anchors"][0]["proof_ref"] = "sha256:" + "9" * 64
+        unbacked = verify_bundle(bundle)
+        self.assertEqual(unbacked.verdict, "UNTRUSTED")
+        self.assertEqual(unbacked.codes(), ["unbacked_verification_claim"])
+
+        bundle["cross_layer_anchors"][0]["binding_mode"] = "bogus"
+        bad_shape = verify_bundle(bundle)
+        self.assertEqual(bad_shape.verdict, "UNTRUSTED")
+        self.assertEqual(bad_shape.codes(), ["anchor_invalid"])
+
+    def test_causal_relations_future_ref_is_insufficient(self):
+        bundle = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        bundle.pop("cross_layer_anchors", None)
+        term_digest = receipt_digest(bundle["receipts"][-1])
+        bundle["receipts"][2]["body"]["causal_relations"] = [
+            {"ref": term_digest, "relation": "parent"}
+        ]
+        self._resign(bundle)
+        res = verify_bundle(bundle)
+        self.assertEqual(res.verdict, "INSUFFICIENT_EVIDENCE")
+        self.assertIn(f"relation_unknown:{term_digest}", res.insufficient_reasons)
+
+
 class TestPrimitives(unittest.TestCase):
     def test_raw_json_rejects_duplicate_members_and_cli_inputs(self):
         from continuity_receipt import strict_json, verify

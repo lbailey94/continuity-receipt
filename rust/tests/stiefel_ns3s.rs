@@ -412,3 +412,69 @@ fn cpr_revocation_statement_json_bridge() {
     assert!(ledger.contains(1));
     assert!(ledger.contains(3));
 }
+
+#[test]
+fn tombstone_ledger_digest_and_state_commitment_erasure_binding() {
+    use continuity_receipt::canon::sha256_prefixed;
+
+    let dim = 8;
+    let rank = 2;
+    let mut ledger = StiefelVaultLedger::new();
+    for id in [10_u64, 3, 7, 15] {
+        ledger
+            .push(make_vault(id, dim, rank, 1.0))
+            .expect("push vault");
+    }
+
+    // Revoke in non-sorted order: digest must sort and deduplicate revoked IDs canonically.
+    assert!(ledger.revoke(10));
+    assert!(ledger.revoke(3));
+    assert!(!ledger.revoke(3));
+    assert_eq!(ledger.revoked_count(), 2);
+    assert_eq!(ledger.revoked_vault_ids(), vec![3, 10]);
+
+    let expected_canonical = br#"{"erasure_count":2,"revoked_vault_ids":[3,10]}"#;
+    let expected_digest = sha256_prefixed(expected_canonical);
+    assert_eq!(ledger.tombstone_ledger_digest(), expected_digest);
+
+    // 1. Exact match passes
+    let commitment_ok = json!({
+        "state_kind": "stiefel-ns3s/2.0",
+        "scope": "vault-ledger:main",
+        "count": 2,
+        "head_digest": "sha256:".to_string() + &"1".repeat(64),
+        "erasure_count": 2,
+        "erased_ids_digest": expected_digest,
+        "revision": 2
+    });
+    ledger
+        .verify_state_commitment_erasure(&commitment_ok)
+        .expect("matching erasure commitment must verify");
+
+    // 2. Tampered erasure_count fails closed
+    let mut tampered_count = commitment_ok.clone();
+    tampered_count["erasure_count"] = json!(1);
+    let err_count = ledger
+        .verify_state_commitment_erasure(&tampered_count)
+        .expect_err("tampered erasure_count must fail");
+    assert!(matches!(err_count, StiefelError::VaultInvariant(_)));
+
+    // 3. Resurrected vault mismatch (pre-erasure snapshot ledger missing vault 10 revocation)
+    let mut resurrected_ledger = StiefelVaultLedger::new();
+    for id in [10_u64, 3, 7, 15] {
+        resurrected_ledger
+            .push(make_vault(id, dim, rank, 1.0))
+            .expect("push");
+    }
+    assert!(resurrected_ledger.revoke(3));
+    let err_resurrect = resurrected_ledger
+        .verify_state_commitment_erasure(&commitment_ok)
+        .expect_err("resurrected vault snapshot must fail commitment verification");
+    assert!(matches!(err_resurrect, StiefelError::VaultInvariant(_)));
+
+    // 4. Re-inserting a previously revoked vault_id into the active ledger fails closed
+    let err_repush = ledger
+        .push(make_vault(10, dim, rank, 1.0))
+        .expect_err("re-inserting revoked vault must be refused");
+    assert!(matches!(err_repush, StiefelError::VaultInvariant(_)));
+}

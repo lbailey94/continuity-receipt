@@ -99,7 +99,7 @@ def make_phi_bundle(did: str, key, issued_at: str = "2026-01-10T00:00:00Z") -> d
 class TestAuditOrderingAndFailFast(unittest.TestCase):
     def test_all_80_vectors_exact_ordered_expected_codes(self):
         entries = load_all_manifest_entries()
-        self.assertEqual(len(entries), 80)
+        self.assertEqual(len(entries), 84)
         for entry in entries:
             bundle = json.loads((VECTORS / entry["file"]).read_text(encoding="utf-8"))
             result = verify_bundle(bundle, require_anchor=entry["require_anchor"])
@@ -134,7 +134,7 @@ class TestAuditOrderingAndFailFast(unittest.TestCase):
                     self.assertIn(key, result.summary, f"{entry['file']} missing {key}")
             else:
                 self.assertEqual(result.errors, [], entry["file"])
-        self.assertEqual(untrusted_count, 42)
+        self.assertEqual(untrusted_count, 44)
 
     def test_cli_fail_fast_verify_and_disclose(self):
         vector_path = VECTORS / "03_tampered_body.json"
