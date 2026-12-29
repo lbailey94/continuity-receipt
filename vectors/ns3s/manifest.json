@@ -1,0 +1,85 @@
+{
+  "fixtures": [
+    {
+      "active_vault_ids": [
+        "9"
+      ],
+      "active_vaults": [
+        {
+          "balanced_gain": 1.0,
+          "d_in": 4,
+          "d_out": 4,
+          "layer_name": "blk0.attn_q",
+          "rank": 2,
+          "vault_id": "9"
+        }
+      ],
+      "byte_length": 111,
+      "expect_ok": true,
+      "file": "valid_active_and_tombstones.ns3s",
+      "n_records": 1,
+      "n_revoked": 2,
+      "revoked_vault_ids": [
+        "1",
+        "5"
+      ],
+      "tombstone_ledger_digest": "sha256:3828caf346bb95afbbb454674a86804c37fe45dd6faf5d25e9f90c20b170ef29"
+    },
+    {
+      "active_vault_ids": [],
+      "active_vaults": [],
+      "byte_length": 32,
+      "expect_ok": true,
+      "file": "valid_empty_active_tombstones.ns3s",
+      "n_records": 0,
+      "n_revoked": 2,
+      "revoked_vault_ids": [
+        "0",
+        "18446744073709551615"
+      ],
+      "tombstone_ledger_digest": "sha256:f65d96148fff88069a02f5eb0139a8f382208a9b73722444145386304378e37b"
+    },
+    {
+      "active_vault_ids": [],
+      "active_vaults": [],
+      "byte_length": 16,
+      "expect_ok": true,
+      "file": "valid_empty.ns3s",
+      "n_records": 0,
+      "n_revoked": 0,
+      "revoked_vault_ids": [],
+      "tombstone_ledger_digest": "sha256:677f8faae573457f5c64fd240475d2d7c2b98f55aae82d5a35d1f6a8b73ecbc1"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "vault_invariant",
+      "file": "tampered_tombstone_unsorted.ns3s"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "vault_invariant",
+      "file": "tampered_tombstone_duplicate.ns3s"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "vault_invariant",
+      "file": "tampered_tombstone_collision.ns3s"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "unexpected_eof",
+      "file": "truncated_header.ns3s"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "invalid_magic",
+      "file": "bad_magic_v2.ns3s"
+    },
+    {
+      "expect_ok": false,
+      "expected_error_code": "trailing_bytes",
+      "file": "trailing_byte.ns3s"
+    }
+  ],
+  "format": "ns3s-v3-fixtures/1"
+}
