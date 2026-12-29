@@ -36,6 +36,7 @@ import {
 
 export const ANCHOR_TYPES: readonly string[] = ["opentimestamps", "public-chain", "scitt", "custom"];
 export const PROVENANCE_PREFIXES: readonly string[] = ["sha256:", "merkle-sha256:"];
+// Pre-wired for 0.7 candidate; SUPPORTED_SPECS activates 0.1-0.6 only.
 const OBS_SPECS: readonly string[] = ["continuity-receipt/0.6", "continuity-receipt/0.7"];
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
 export const MAX_RECEIPTS = 10_000;
@@ -225,6 +226,7 @@ export async function verifyBundle(
   let expectedPrev: string | null = null;
   const receiptDigests: Array<string | null> = new Array(receipts.length).fill(null);
   const sigVerified: boolean[] = new Array(receipts.length).fill(false);
+  const digestByReceipt = new WeakMap<Receipt, string | null>();
 
   for (let index = 0; index < receipts.length; index++) {
     const receipt = receipts[index];
@@ -280,6 +282,7 @@ export async function verifyBundle(
     }
     const digest = await tryDigest(receipt);
     receiptDigests[index] = digest;
+    digestByReceipt.set(receipt, digest);
     if (digest === null) {
       fatal(
         result,
@@ -339,9 +342,9 @@ export async function verifyBundle(
   await checkRevocations(result, bundle, wellFormed, externalRevocations);
   await checkAnchors(result, bundle, wellFormed, requireAnchor);
   await checkChainHead(result, bundle, wellFormed, requireAnchor);
-  const backedRefs = await collectBackedRefs(bundle, receipts, receiptDigests, sigVerified);
-  checkNegativeScope(result, wellFormed, backedRefs);
-  checkCrossLayerAnchors(result, bundle, wellFormed, requireAnchor, backedRefs);
+  const { sigRefs, anchorRefs } = collectBackedRefs(bundle, receipts, receiptDigests, sigVerified);
+  checkNegativeScope(result, wellFormed, digestByReceipt, sigRefs, anchorRefs);
+  checkCrossLayerAnchors(result, bundle, wellFormed, requireAnchor, digestByReceipt, sigRefs, anchorRefs);
   checkCausalRelations(result, receipts, receiptDigests);
 
   const types = wellFormed.map((receipt) => receipt["type"] ?? null);
@@ -1210,22 +1213,25 @@ function isObsSpec(spec: unknown): boolean {
   return typeof spec === "string" && OBS_SPECS.includes(spec);
 }
 
-async function collectBackedRefs(
+function collectBackedRefs(
   bundle: Receipt,
   receipts: unknown[],
   receiptDigests: Array<string | null>,
   sigVerified: boolean[],
-): Promise<Set<string>> {
-  const backed = new Set<string>();
-  const byId = new Map<string, Receipt>();
+): { sigRefs: Set<string>; anchorRefs: Set<string> } {
+  const sigRefs = new Set<string>();
+  const anchorRefs = new Set<string>();
+  const byIdDigest = new Map<string, string>();
   for (let i = 0; i < receipts.length; i++) {
     const r = receipts[i];
     if (isPlainObject(r)) {
-      const rid = r["receipt_id"];
-      if (typeof rid === "string") byId.set(rid, r);
       const digest = receiptDigests[i];
+      const rid = r["receipt_id"];
+      if (typeof rid === "string" && digest !== null && digest !== undefined) {
+        byIdDigest.set(rid, digest);
+      }
       if (digest !== null && digest !== undefined && sigVerified[i]) {
-        backed.add(digest);
+        sigRefs.add(digest);
       }
     }
   }
@@ -1234,29 +1240,41 @@ async function collectBackedRefs(
     for (const anchor of anchors) {
       if (!isPlainObject(anchor)) continue;
       const targetKey = anchor["target"];
-      const target = typeof targetKey === "string" ? byId.get(targetKey) : undefined;
-      if (!target) continue;
-      const digest = await tryDigest(target);
+      const digest = typeof targetKey === "string" ? byIdDigest.get(targetKey) : undefined;
+      if (!digest) continue;
       const meta = anchor["anchor"];
       if (
-        digest !== null &&
         anchor["hash"] === digest &&
         isPlainObject(meta) &&
         Object.keys(meta).length > 0 &&
         typeof meta["type"] === "string" &&
         ANCHOR_TYPES.includes(meta["type"])
       ) {
-        backed.add(digest);
+        anchorRefs.add(digest);
       }
     }
   }
-  return backed;
+  return { sigRefs, anchorRefs };
+}
+
+function isBackedRef(
+  proofRef: unknown,
+  selfDigest: string | null | undefined,
+  sigRefs: Set<string>,
+  anchorRefs: Set<string>,
+): boolean {
+  if (typeof proofRef !== "string" || proofRef === "") return false;
+  if (anchorRefs.has(proofRef)) return true;
+  if (selfDigest !== null && selfDigest !== undefined && proofRef === selfDigest) return false;
+  return sigRefs.has(proofRef);
 }
 
 function checkNegativeScope(
   result: VerifyResult,
   receipts: Receipt[],
-  backedRefs: Set<string>,
+  digestByReceipt: WeakMap<Receipt, string | null>,
+  sigRefs: Set<string>,
+  anchorRefs: Set<string>,
 ): void {
   const allUncheckedItems = new Set<string>();
 
@@ -1372,7 +1390,7 @@ function checkNegativeScope(
             `claim ${repr(item)} marked verified contradicts negative_scope.unchecked`,
             rid,
           );
-        } else if (typeof proofRef !== "string" || proofRef === "" || !backedRefs.has(proofRef)) {
+        } else if (!isBackedRef(proofRef, digestByReceipt.get(receipt), sigRefs, anchorRefs)) {
           fatal(
             result,
             "unbacked_verification_claim",
@@ -1394,11 +1412,17 @@ function checkCrossLayerAnchors(
   bundle: Receipt,
   receipts: Receipt[],
   requireAnchor: boolean,
-  backedRefs: Set<string>,
+  digestByReceipt: WeakMap<Receipt, string | null>,
+  sigRefs: Set<string>,
+  anchorRefs: Set<string>,
 ): void {
   const unobservableAnchors: string[] = [];
 
-  const checkEntries = (entriesVal: unknown, rid: unknown): void => {
+  const checkEntries = (
+    entriesVal: unknown,
+    rid: unknown,
+    selfDigest: string | null | undefined,
+  ): void => {
     if (!Array.isArray(entriesVal)) {
       fatal(result, "anchor_invalid", "cross_layer_anchors must be a list", rid);
       return;
@@ -1456,7 +1480,7 @@ function checkCrossLayerAnchors(
           result.provisional_reasons.push(`cross_layer_anchor_unverified:${layer}:${reference}`);
         }
       } else {
-        if (typeof proofRef !== "string" || proofRef === "" || !backedRefs.has(proofRef)) {
+        if (!isBackedRef(proofRef, selfDigest, sigRefs, anchorRefs)) {
           fatal(
             result,
             "unbacked_verification_claim",
@@ -1469,7 +1493,7 @@ function checkCrossLayerAnchors(
   };
 
   if (isObsSpec(bundle["spec"]) && (bundle["cross_layer_anchors"] ?? null) !== null) {
-    checkEntries(bundle["cross_layer_anchors"], null);
+    checkEntries(bundle["cross_layer_anchors"], null, null);
   }
 
   for (const receipt of receipts) {
@@ -1477,7 +1501,7 @@ function checkCrossLayerAnchors(
     const body = receipt["body"];
     if (!isPlainObject(body)) continue;
     if ((body["cross_layer_anchors"] ?? null) !== null) {
-      checkEntries(body["cross_layer_anchors"], receipt["receipt_id"] ?? null);
+      checkEntries(body["cross_layer_anchors"], receipt["receipt_id"] ?? null, digestByReceipt.get(receipt));
     }
   }
 

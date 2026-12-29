@@ -299,6 +299,37 @@ class TestPACMIConformance(unittest.TestCase):
         self.assertEqual(r_resurrect.score, "9/10")
         self.assertEqual({t.code: t.status for t in r_resurrect.threats}["T10"], pacmi.STATUS_VULNERABLE)
 
+    def test_scitt_check_preserves_unsigned_receipt_digest_for_scitt_and_ots(self):
+        from unittest.mock import patch
+        from continuity_receipt.bundle import receipt_digest
+
+        r0 = self.state_bundle["receipts"][0]
+        r0_unsigned = receipt_digest(r0)
+        _issuer_did, issuer_key = keys.generate(keys.deterministic_seed("pacmi-b2-issuer"))
+        ts_did, ts_key = keys.generate(keys.deterministic_seed("pacmi-b2-ts"))
+        stmt = scitt_cose.emit_cose_sign1_statement(r0, issuer_key)
+        rcpt = scitt_cose.emit_scitt_receipt(stmt, ts_key)
+        real_verify = scitt_cose.verify_cose_sign1_statement
+
+        def _fake_verify_unsigned(cose_bytes):
+            from dataclasses import replace
+
+            return replace(real_verify(cose_bytes), payload_digest=r0_unsigned)
+
+        ots_proof, ots_header = _make_ots_proof_and_header(r0_unsigned)
+        with patch.object(scitt_cose, "verify_cose_sign1_statement", side_effect=_fake_verify_unsigned):
+            report = pacmi.evaluate_pacmi(
+                self.state_bundle,
+                scitt_statement_cose=stmt,
+                scitt_receipt_cose=rcpt,
+                scitt_ts_pubkey_did=ts_did,
+                ots_proof_bytes=ots_proof,
+                ots_block_header=ots_header,
+            )
+        self.assertTrue(report.scitt_rfc9943_cose_compliant)
+        self.assertTrue(report.offstore_anchor_verified)
+        self.assertEqual({t.code: t.status for t in report.threats}["T09"], pacmi.STATUS_SAFE)
+
 
 if __name__ == "__main__":
     unittest.main()

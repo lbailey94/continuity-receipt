@@ -23,6 +23,7 @@ MAX_BUNDLE_BYTES = 8 * 1024 * 1024
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MERKLE_RE = re.compile(r"^merkle-sha256:[0-9a-f]{64}$")
 _SCALAR_TYPES = (str, int, bool, type(None), float)
+# Pre-wired for 0.7 candidate; SUPPORTED_SPECS activates 0.1-0.6 only.
 _OBS_SPECS = ("continuity-receipt/0.6", "continuity-receipt/0.7")
 
 
@@ -381,9 +382,9 @@ def verify_bundle(
         _check_revocations(result, bundle, well_formed, external_revocations, eval_dt=eval_dt)
         _check_anchors(result, bundle, well_formed, require_anchor, digest_cache)
         _check_chain_head(result, bundle, well_formed, require_anchor, digest_cache)
-        backed_refs = _collect_backed_refs(bundle, well_formed, digest_cache, sig_verified)
-        _check_negative_scope(result, well_formed, backed_refs)
-        _check_cross_layer_anchors(result, bundle, well_formed, require_anchor, backed_refs)
+        sig_refs, anchor_refs = _collect_backed_refs(bundle, receipts, digest_cache, sig_verified)
+        _check_negative_scope(result, well_formed, digest_cache, sig_refs, anchor_refs)
+        _check_cross_layer_anchors(result, bundle, well_formed, require_anchor, digest_cache, sig_refs, anchor_refs)
         _check_causal_relations(result, receipts, digest_cache)
     except _FailFastAbort:
         pass
@@ -1160,17 +1161,20 @@ def _collect_backed_refs(
     receipts: list,
     digest_cache: dict[int, str | None],
     sig_verified: dict[int, bool],
-) -> set[str]:
-    """Return verified receipt digests and anchor hashes with non-empty anchor metadata."""
-    backed: set[str] = set()
+) -> tuple[set[str], set[str]]:
+    """Return (sig_verified_digests, anchored_hashes_with_metadata) structurally."""
+    sig_refs: set[str] = set()
+    anchor_refs: set[str] = set()
     by_id: dict[str, dict] = {}
     for r in receipts:
+        if not isinstance(r, dict):
+            continue
         rid = r.get("receipt_id")
         if isinstance(rid, str):
             by_id[rid] = r
         digest = digest_cache.get(id(r))
         if digest is not None and sig_verified.get(id(r)):
-            backed.add(digest)
+            sig_refs.add(digest)
     anchors = bundle.get("anchors")
     if isinstance(anchors, list):
         for anchor in anchors:
@@ -1189,16 +1193,33 @@ def _collect_backed_refs(
                 and len(meta) > 0
                 and meta.get("type") in ANCHOR_TYPES
             ):
-                backed.add(anchor["hash"])
-    return backed
+                anchor_refs.add(anchor["hash"])
+    return sig_refs, anchor_refs
+
+
+def _is_backed_ref(
+    proof_ref: str | None,
+    self_digest: str | None,
+    sig_refs: set[str],
+    anchor_refs: set[str],
+) -> bool:
+    if not isinstance(proof_ref, str) or not proof_ref:
+        return False
+    if proof_ref in anchor_refs:
+        return True
+    if self_digest is not None and proof_ref == self_digest:
+        return False
+    return proof_ref in sig_refs
 
 
 def _check_negative_scope(
     result: VerifyResult,
     receipts: list,
-    backed_refs: set[str],
+    digest_cache: dict[int, str | None],
+    sig_refs: set[str],
+    anchor_refs: set[str],
 ) -> None:
-    """0.6/0.7 negative_scope: typed unchecked items, contradiction refusal, and proof_ref backing."""
+    """0.6/0.7 negative_scope: typed unchecked items, contradiction refusal, and non-self-backed proof_ref."""
     all_unchecked_items: set[str] = set()
     for receipt in receipts:
         if receipt.get("spec") not in _OBS_SPECS:
@@ -1304,7 +1325,7 @@ def _check_negative_scope(
                         f"claim {item!r} marked verified contradicts negative_scope.unchecked",
                         rid,
                     )
-                elif not isinstance(proof_ref, str) or not proof_ref or proof_ref not in backed_refs:
+                elif not _is_backed_ref(proof_ref, digest_cache.get(id(receipt)), sig_refs, anchor_refs):
                     _fatal(
                         result,
                         "unbacked_verification_claim",
@@ -1321,12 +1342,14 @@ def _check_cross_layer_anchors(
     bundle: dict,
     receipts: list,
     require_anchor: bool,
-    backed_refs: set[str],
+    digest_cache: dict[int, str | None],
+    sig_refs: set[str],
+    anchor_refs: set[str],
 ) -> None:
-    """0.6/0.7 cross_layer_anchors: typed cross-layer anchor disclosures and proof_ref resolution."""
+    """0.6/0.7 cross_layer_anchors: typed cross-layer anchor disclosures and non-self-backed proof_ref resolution."""
     unobservable_anchors: list[str] = []
 
-    def check_entries(entries, rid) -> None:
+    def check_entries(entries, rid, self_digest: str | None) -> None:
         if not isinstance(entries, list):
             _fatal(result, "anchor_invalid", "cross_layer_anchors must be a list", rid)
             return
@@ -1361,7 +1384,7 @@ def _check_cross_layer_anchors(
                 if require_anchor:
                     result.provisional_reasons.append(f"cross_layer_anchor_unverified:{layer}:{reference}")
             else:
-                if not isinstance(proof_ref, str) or not proof_ref or proof_ref not in backed_refs:
+                if not _is_backed_ref(proof_ref, self_digest, sig_refs, anchor_refs):
                     _fatal(
                         result,
                         "unbacked_verification_claim",
@@ -1370,7 +1393,7 @@ def _check_cross_layer_anchors(
                     )
 
     if bundle.get("spec") in _OBS_SPECS and bundle.get("cross_layer_anchors") is not None:
-        check_entries(bundle.get("cross_layer_anchors"), None)
+        check_entries(bundle.get("cross_layer_anchors"), None, None)
 
     for receipt in receipts:
         if receipt.get("spec") not in _OBS_SPECS:
@@ -1379,7 +1402,7 @@ def _check_cross_layer_anchors(
         if not isinstance(body, dict):
             continue
         if body.get("cross_layer_anchors") is not None:
-            check_entries(body.get("cross_layer_anchors"), receipt.get("receipt_id"))
+            check_entries(body.get("cross_layer_anchors"), receipt.get("receipt_id"), digest_cache.get(id(receipt)))
 
     if unobservable_anchors:
         result.summary["unobservable_anchors"] = unobservable_anchors

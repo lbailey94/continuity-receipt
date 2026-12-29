@@ -20,7 +20,11 @@ use crate::verify::verify_revocation_statements;
 pub const NS3S_MAGIC_V1: &[u8; 8] = b"NS3S\x01\x00\x00\x00";
 
 /// Magic header for per-vault `NS3S` v2 sidecars (`NS3S\x02\x00\x00\x00`).
+/// Note: v2 omits `revoked_ids`; use `NS3S` v3 when persistent Law 7 tombstones are required.
 pub const NS3S_MAGIC_V2: &[u8; 8] = b"NS3S\x02\x00\x00\x00";
+
+/// Magic header for per-vault `NS3S` v3 sidecars (`NS3S\x03\x00\x00\x00`) with persistent Law 7 tombstones.
+pub const NS3S_MAGIC_V3: &[u8; 8] = b"NS3S\x03\x00\x00\x00";
 
 /// Maximum serialized byte budget allowed for any single vault record (16 MiB).
 pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
@@ -561,14 +565,48 @@ impl StiefelVaultLedger {
     }
 
     /// Encode all active vaults in the ledger into bounded `NS3S` v2 framing.
+    ///
+    /// Note: v2 preserves backward compatibility and does **not** serialize
+    /// `revoked_ids`. Callers requiring persistent Law 7 tombstone digests
+    /// across reload must use [`Self::encode_ns3s_v3`].
     pub fn encode_ns3s_v2(&self) -> Result<Vec<u8>, StiefelError> {
+        self.encode_ns3s_with_magic(NS3S_MAGIC_V2, false)
+    }
+
+    /// Encode all active vaults and sorted Law 7 `revoked_ids` tombstones into
+    /// bounded `NS3S` v3 framing (`NS3S\x03\x00\x00\x00`).
+    pub fn encode_ns3s_v3(&self) -> Result<Vec<u8>, StiefelError> {
+        self.encode_ns3s_with_magic(NS3S_MAGIC_V3, true)
+    }
+
+    fn encode_ns3s_with_magic(
+        &self,
+        magic: &[u8; 8],
+        include_revoked: bool,
+    ) -> Result<Vec<u8>, StiefelError> {
         let active_vaults: Vec<&StiefelInt8Vault> =
             self.slots.iter().filter_map(Option::as_ref).collect();
 
         let n_records = u32::try_from(active_vaults.len())
             .map_err(|_| StiefelError::DimensionOverflow("n_records exceeds u32::MAX"))?;
+        let n_revoked = if include_revoked {
+            u32::try_from(self.revoked_ids.len())
+                .map_err(|_| StiefelError::DimensionOverflow("n_revoked exceeds u32::MAX"))?
+        } else {
+            0
+        };
 
-        let mut total_bytes: usize = 12; // 8-byte magic + 4-byte n_records
+        let mut total_bytes: usize = if include_revoked { 16 } else { 12 };
+        if include_revoked {
+            let revoked_bytes = self
+                .revoked_ids
+                .len()
+                .checked_mul(8)
+                .ok_or(StiefelError::DimensionOverflow("revoked_ids byte size"))?;
+            total_bytes = total_bytes
+                .checked_add(revoked_bytes)
+                .ok_or(StiefelError::DimensionOverflow("total sidecar bytes"))?;
+        }
         for vault in &active_vaults {
             vault.validate()?;
             let rec_bytes = checked_v2_record_bytes(
@@ -595,8 +633,11 @@ impl StiefelVaultLedger {
         }
 
         let mut buf = Vec::with_capacity(total_bytes);
-        buf.extend_from_slice(NS3S_MAGIC_V2);
+        buf.extend_from_slice(magic);
         buf.extend_from_slice(&n_records.to_le_bytes());
+        if include_revoked {
+            buf.extend_from_slice(&n_revoked.to_le_bytes());
+        }
 
         for vault in active_vaults {
             let name_bytes = vault.layer_name.as_bytes();
@@ -633,10 +674,16 @@ impl StiefelVaultLedger {
             }
         }
 
+        if include_revoked {
+            for &id in &self.revoked_ids {
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+
         Ok(buf)
     }
 
-    /// Decode either `NS3S` v1 or `NS3S` v2 bytes based on the 8-byte magic header.
+    /// Decode `NS3S` v1, v2, or v3 bytes based on the 8-byte magic header.
     pub fn decode_ns3s(bytes: &[u8]) -> Result<Self, StiefelError> {
         if bytes.len() > MAX_SIDECAR_BYTES {
             return Err(StiefelError::SidecarTooLarge {
@@ -652,6 +699,8 @@ impl StiefelVaultLedger {
             Self::decode_ns3s_v1(bytes)
         } else if magic == NS3S_MAGIC_V2 {
             Self::decode_ns3s_v2(bytes)
+        } else if magic == NS3S_MAGIC_V3 {
+            Self::decode_ns3s_v3(bytes)
         } else {
             Err(StiefelError::InvalidMagic)
         }
@@ -757,7 +806,62 @@ impl StiefelVaultLedger {
             return Err(StiefelError::InvalidMagic);
         }
         let n_records = cursor.read_u32_le()? as usize;
+        let ledger = Self::decode_v2_records(&mut cursor, n_records)?;
+        if cursor.remaining() != 0 {
+            return Err(StiefelError::TrailingBytes(cursor.remaining()));
+        }
+        Ok(ledger)
+    }
 
+    /// Decode `NS3S` v3 (`NS3S\x03\x00\x00\x00`) preserving active vaults and sorted Law 7 tombstones.
+    pub fn decode_ns3s_v3(bytes: &[u8]) -> Result<Self, StiefelError> {
+        if bytes.len() > MAX_SIDECAR_BYTES {
+            return Err(StiefelError::SidecarTooLarge {
+                size: bytes.len(),
+                max: MAX_SIDECAR_BYTES,
+            });
+        }
+        let mut cursor = ByteCursor::new(bytes);
+        let magic = cursor.read_array::<8>()?;
+        if &magic != NS3S_MAGIC_V3 {
+            return Err(StiefelError::InvalidMagic);
+        }
+        let n_records = cursor.read_u32_le()? as usize;
+        let n_revoked = cursor.read_u32_le()? as usize;
+        let mut ledger = Self::decode_v2_records(&mut cursor, n_records)?;
+
+        let revoked_bytes = n_revoked
+            .checked_mul(8)
+            .ok_or(StiefelError::DimensionOverflow("n_revoked * 8"))?;
+        if revoked_bytes > cursor.remaining() {
+            return Err(StiefelError::UnexpectedEof);
+        }
+        let mut prev: Option<u64> = None;
+        for _ in 0..n_revoked {
+            let id = cursor.read_u64_le()?;
+            if prev.is_some_and(|p| id <= p) {
+                return Err(StiefelError::VaultInvariant(
+                    "revoked_vault_ids in NS3S v3 must be strictly sorted and unique",
+                ));
+            }
+            if ledger.id_to_slots.contains_key(&id) {
+                return Err(StiefelError::VaultInvariant(
+                    "revoked_vault_id collides with active vault in NS3S v3",
+                ));
+            }
+            prev = Some(id);
+            ledger.revoked_ids.insert(id);
+        }
+        if cursor.remaining() != 0 {
+            return Err(StiefelError::TrailingBytes(cursor.remaining()));
+        }
+        Ok(ledger)
+    }
+
+    fn decode_v2_records(
+        cursor: &mut ByteCursor<'_>,
+        n_records: usize,
+    ) -> Result<Self, StiefelError> {
         let min_needed = n_records
             .checked_mul(MIN_V2_RECORD_BYTES)
             .ok_or(StiefelError::DimensionOverflow("n_records * min_record_bytes"))?;
@@ -822,10 +926,6 @@ impl StiefelVaultLedger {
                 v_i8,
             };
             ledger.push(vault)?;
-        }
-
-        if cursor.remaining() != 0 {
-            return Err(StiefelError::TrailingBytes(cursor.remaining()));
         }
         Ok(ledger)
     }

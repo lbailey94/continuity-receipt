@@ -8,7 +8,7 @@ use continuity_receipt::canon::canonical_bytes;
 use continuity_receipt::disclose::{deterministic_seed, did_from_signing_key};
 use continuity_receipt::{
     apply_revocation_statements, StiefelError, StiefelInt8Vault, StiefelVaultLedger,
-    MAX_SIDECAR_BYTES, MAX_VAULT_BYTES, NS3S_MAGIC_V1, NS3S_MAGIC_V2,
+    MAX_SIDECAR_BYTES, MAX_VAULT_BYTES, NS3S_MAGIC_V1, NS3S_MAGIC_V2, NS3S_MAGIC_V3,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Map, Value};
@@ -477,4 +477,79 @@ fn tombstone_ledger_digest_and_state_commitment_erasure_binding() {
         .push(make_vault(10, dim, rank, 1.0))
         .expect_err("re-inserting revoked vault must be refused");
     assert!(matches!(err_repush, StiefelError::VaultInvariant(_)));
+}
+
+#[test]
+fn ns3s_v3_persists_tombstones_and_fails_closed_on_corrupt_revoked_list() {
+    let dim = 8;
+    let rank = 2;
+    let mut ledger = StiefelVaultLedger::new();
+    for id in [1_u64, 5, 9] {
+        ledger.push(make_vault(id, dim, rank, 1.0)).expect("push");
+    }
+    assert!(ledger.revoke(5));
+    assert!(ledger.revoke(1));
+
+    // v2 intentionally omits revoked_ids
+    let v2_bytes = ledger.encode_ns3s_v2().expect("encode v2");
+    let decoded_v2 = StiefelVaultLedger::decode_ns3s(&v2_bytes).expect("decode v2");
+    assert_eq!(decoded_v2.revoked_count(), 0);
+
+    // v3 persists sorted revoked_ids, digest, and re-insert refusal
+    let v3_bytes = ledger.encode_ns3s_v3().expect("encode v3");
+    assert_eq!(&v3_bytes[..8], NS3S_MAGIC_V3);
+    let mut decoded_v3 = StiefelVaultLedger::decode_ns3s(&v3_bytes).expect("decode v3");
+    assert_eq!(decoded_v3.active_count(), 1);
+    assert!(decoded_v3.contains(9));
+    assert_eq!(decoded_v3.revoked_vault_ids(), vec![1, 5]);
+    assert_eq!(decoded_v3.tombstone_ledger_digest(), ledger.tombstone_ledger_digest());
+    let commitment = json!({
+        "erasure_count": ledger.revoked_count(),
+        "erased_ids_digest": ledger.tombstone_ledger_digest(),
+    });
+    assert!(decoded_v3.verify_state_commitment_erasure(&commitment).is_ok());
+    assert!(matches!(
+        decoded_v3.push(make_vault(5, dim, rank, 1.0)),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+
+    // Unsorted revoked list -> rejected
+    let mut unsorted = v3_bytes.clone();
+    let tail = unsorted.len() - 16;
+    unsorted[tail..tail + 8].copy_from_slice(&5_u64.to_le_bytes());
+    unsorted[tail + 8..tail + 16].copy_from_slice(&1_u64.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&unsorted),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+
+    // Duplicate revoked ID -> rejected
+    let mut dup = v3_bytes.clone();
+    dup[tail + 8..tail + 16].copy_from_slice(&1_u64.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&dup),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+
+    // Active vault ID collision in revoked list -> rejected
+    let mut collide = v3_bytes.clone();
+    collide[tail + 8..tail + 16].copy_from_slice(&9_u64.to_le_bytes());
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&collide),
+        Err(StiefelError::VaultInvariant(_))
+    ));
+
+    // Truncated revoked section -> UnexpectedEof
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&v3_bytes[..v3_bytes.len() - 1]),
+        Err(StiefelError::UnexpectedEof)
+    ));
+
+    // Trailing byte -> TrailingBytes
+    let mut trailing = v3_bytes;
+    trailing.push(0xAA);
+    assert!(matches!(
+        StiefelVaultLedger::decode_ns3s_v3(&trailing),
+        Err(StiefelError::TrailingBytes(1))
+    ));
 }

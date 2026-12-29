@@ -182,6 +182,29 @@ class TestTruthfulObservability(unittest.TestCase):
         self.assertEqual(res.verdict, "INSUFFICIENT_EVIDENCE")
         self.assertIn(f"relation_unknown:{term_digest}", res.insufficient_reasons)
 
+    def test_self_backing_proof_ref_refused_unless_anchored(self):
+        from continuity_receipt.verify import _is_backed_ref
+
+        bundle = json.loads((VECTORS / "27c_cross_layer_declared_only.json").read_text(encoding="utf-8"))
+        bundle.pop("cross_layer_anchors", None)
+        r0_digest = receipt_digest(bundle["receipts"][0])
+        r3_digest = receipt_digest(bundle["receipts"][3])
+
+        # Self-backing refused unless backed by an anchors[] entry
+        self.assertFalse(_is_backed_ref(r3_digest, r3_digest, {r3_digest}, set()))
+        self.assertTrue(_is_backed_ref(r3_digest, r3_digest, {r3_digest}, {r3_digest}))
+        # Distinct sig-verified receipt digest accepted
+        self.assertTrue(_is_backed_ref(r0_digest, r3_digest, {r0_digest, r3_digest}, set()))
+        # Bundle-level (self_digest=None) accepts sig-verified receipt digest
+        self.assertTrue(_is_backed_ref(r0_digest, None, {r0_digest}, set()))
+
+        # End-to-end: distinct receipt digest in negative_scope.claims stays TRUSTED
+        bundle["receipts"][3]["body"]["negative_scope"] = {
+            "claims": [{"item": "egress_isolated", "status": "verified", "proof_ref": r0_digest}]
+        }
+        self._resign(bundle)
+        self.assertEqual(verify_bundle(bundle).verdict, "TRUSTED")
+
 
 class TestPrimitives(unittest.TestCase):
     def test_raw_json_rejects_duplicate_members_and_cli_inputs(self):

@@ -378,21 +378,28 @@ is non-empty, else `TRUSTED`.
     `receipt_id`, and `digest` against the final receipt (`head_mismatch`),
     and validate optional `chain_head.anchored` (`head_anchor_invalid`, or
     `head_anchor_missing` in `provisional_reasons` under `require_anchor`).
-13. **Negative scope & contradiction gating (0.6/0.7):** optional
+13. **Negative scope & contradiction gating (0.6; pre-wired for 0.7 candidate):** optional
     `body.negative_scope` (`unchecked[]`, `claims[]`). Rejects `unchecked`
     entries asserting verified status or `claims` marked `verified` whose
-    `item` also appears in `unchecked` (`claim_contradiction`); requires any
-    `verified` claim's `proof_ref` to resolve to a verified receipt digest or
-    `anchors[].hash` with non-empty `anchor` metadata
-    (`unbacked_verification_claim`); records valid `unchecked` items in
-    `summary.unobservable_claims`.
-14. **Cross-layer anchors (0.6/0.7):** optional `cross_layer_anchors[]` on
+    `item` also appears in `unchecked` (`claim_contradiction`, applied across
+    all receipts/issuers in the bundle fail-closed). Requires any `verified`
+    claim's `proof_ref` to resolve to either an `anchors[].hash` entry with
+    non-empty `anchor` metadata or a **distinct** signature-verified receipt
+    digest (`proof_ref != self_digest` unless externally anchored in
+    `anchors[]`; otherwise `unbacked_verification_claim`). Records valid
+    `unchecked` items in `summary.unobservable_claims`. Note: `verify_bundle`
+    checks structural reference resolution only; cryptographic verification of
+    external anchor proof bytes lives in `anchor.py` / `scitt_cose.py` /
+    `verification.py` / `pacmi.py`. `continuity-receipt/0.7` remains a
+    schema-only candidate not yet activated in `SUPPORTED_SPECS`.
+14. **Cross-layer anchors (0.6; pre-wired for 0.7 candidate):** optional `cross_layer_anchors[]` on
     bundle or receipt `body` (`anchor_invalid` on malformed entries).
     `binding_mode == "declared_only"` records `summary.unobservable_anchors`
     (and `cross_layer_anchor_unverified:<layer>:<ref>` under `require_anchor`);
     `proof_attached` and `verifier_receipt_bound` require a resolving
-    `proof_ref` (`unbacked_verification_claim`).
-15. **Causal relations (0.6/0.7):** optional `body.causal_relations[]`
+    `proof_ref` (same non-self-backing rule for receipt-level entries;
+    `unbacked_verification_claim`).
+15. **Causal relations (0.6; pre-wired for 0.7 candidate):** optional `body.causal_relations[]`
     (`malformed` on invalid entries). Any entry with `relation == "unknown"`
     or `relation` in `("parent", "supersedes")` referencing a digest absent
     from prior receipts appends `relation_unknown:<ref>` to

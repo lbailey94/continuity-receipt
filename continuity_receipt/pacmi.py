@@ -245,13 +245,8 @@ def evaluate_pacmi(
             else None
         )
         if stmt_res.valid and rcpt_res is not None and rcpt_res.valid and stmt_res.payload_digest:
-            candidate_digests = {report.bundle_digest}
-            for r in receipts:
-                if isinstance(r, dict):
-                    try:
-                        candidate_digests.add(sha256_prefixed(canonical_bytes(r)))
-                    except Exception:
-                        pass
+            # Reuse candidate_digests (includes bundle_digest, unsigned receipt_digest,
+            # and canonical full receipt digest) without mutating downstream anchor checks.
             scitt_ok = stmt_res.payload_digest in candidate_digests
     report.scitt_rfc9943_cose_compliant = scitt_ok
     report.scitt_envelope_compliant = scitt_ok

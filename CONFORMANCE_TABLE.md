@@ -123,10 +123,10 @@ The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 | `chain_head.anchored` reuses the anchor type vocabulary and requires a `proof_ref` | `_check_chain_head` | `check_chain_head` | 25f | 25e | Proof verification is the companion tool's job. |
 | `--require-anchor` with a head present but unanchored adds `head_anchor_missing` (PROVISIONAL) | `_check_chain_head` | `check_chain_head` | 25d | — | Anchoring the head is recommended, not required, in the base spec. |
 | Whole-shape pass rejects a non-object `chain_head` as `malformed` | `_check_shape` | `check_shape` | 25a | unit test (`test_head_shape_refused`) | — |
-| `negative_scope` (`unchecked[]`, `claims[]`): contradiction refusal (`claim_contradiction`), `proof_ref` backing (`unbacked_verification_claim`), and `summary.unobservable_claims` | `_check_negative_scope` | `check_negative_scope` | unit (`test_negative_scope_unchecked_status_verified_refused_and_summary_recorded`) | 27a, 27b | Also enforced in TypeScript (`checkNegativeScope`); valid `unchecked` items populate sorted `summary.unobservable_claims`. |
-| `cross_layer_anchors`: `declared_only` emits `summary.unobservable_anchors` (and `cross_layer_anchor_unverified:<layer>:<ref>` under `--require-anchor`); bound modes require resolving `proof_ref` | `_check_cross_layer_anchors` | `check_cross_layer_anchors` | 27c | unit (`test_cross_layer_proof_attached_and_invalid_shapes`) | Also enforced in TypeScript (`checkCrossLayerAnchors`). |
+| `negative_scope` (`unchecked[]`, `claims[]`): contradiction refusal (`claim_contradiction`), `proof_ref` backing (`unbacked_verification_claim`), and `summary.unobservable_claims` | `_check_negative_scope` | `check_negative_scope` | unit (`test_negative_scope_unchecked_status_verified_refused_and_summary_recorded`) | 27a, 27b | Also enforced in TypeScript (`checkNegativeScope`); valid `unchecked` items populate sorted `summary.unobservable_claims`. Cross-issuer fail-closed; self-backing rejected unless anchored. Structural reference resolution only. |
+| `cross_layer_anchors`: `declared_only` emits `summary.unobservable_anchors` (and `cross_layer_anchor_unverified:<layer>:<ref>` under `--require-anchor`); bound modes require resolving `proof_ref` | `_check_cross_layer_anchors` | `check_cross_layer_anchors` | 27c | unit (`test_cross_layer_proof_attached_and_invalid_shapes`) | Also enforced in TypeScript (`checkCrossLayerAnchors`); self-backing rejected on receipt-level entries unless anchored. |
 | `causal_relations`: `"unknown"` or unresolved `parent`/`supersedes` ref emits `relation_unknown:<ref>` (`INSUFFICIENT_EVIDENCE`) | `_check_causal_relations` | `check_causal_relations` | unit (`test_causal_relations_future_ref_is_insufficient`) | 27d | Also enforced in TypeScript (`checkCausalRelations`); never falls through to `TRUSTED`. |
-| PACMI truthful T09/T10 & Law 7 `.ns3s` tombstone digest binding (`tombstone_ledger_digest`, `verify_state_commitment_erasure`) | `pacmi.evaluate_pacmi` | `StiefelVaultLedger::verify_state_commitment_erasure` | `tests/test_pacmi.py` | `rust/tests/stiefel_ns3s.rs` | In-bundle off-store declarations emit `UNOBSERVABLE` / `unobservable` unless backed by verified SCITT, OTS, or signed verification receipt proof. |
+| PACMI truthful T09/T10 & Law 7 `.ns3s` tombstone digest binding (`tombstone_ledger_digest`, `verify_state_commitment_erasure`, `encode_ns3s_v3`) | `pacmi.evaluate_pacmi` | `StiefelVaultLedger::verify_state_commitment_erasure` | `tests/test_pacmi.py` | `rust/tests/stiefel_ns3s.rs` | In-bundle off-store declarations emit `UNOBSERVABLE` / `unobservable` unless backed by verified SCITT, OTS, or signed verification receipt proof. `NS3S` v3 persists sorted `revoked_ids` (v2 omits tombstones). |
 
 ## H. Python experimental local receiver (implementation behavior only)
 
@@ -139,7 +139,9 @@ The 0.5 corpus is `vectors/manifest-0.5.json` (21 vectors). The published
 
 Standards baseline: **IETF SCITT Architecture (RFC 9943, June 2026)**, **COSE
 Receipts (RFC 9942)**, and **ML-DSA in JOSE/COSE (RFC 9964 / FIPS 204)**.
-Schemas `0.2`–`0.6` and frozen vectors remain immutable.
+Schemas `0.2`–`0.6` and frozen vectors remain immutable. `continuity-receipt/0.7`
+is currently schema-only and is not yet activated in `SUPPORTED_SPECS` in the
+Python, Rust, or TypeScript bundle verifiers (stages 13–15 are pre-wired).
 
 | Rule | Python | Rust | TypeScript | Notes |
 |---|---|---|---|---|

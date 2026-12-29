@@ -72,21 +72,26 @@ error (`len(errors) == 1`, equal to `primary_code` / `expected_code`), records
 12. **Chain head (0.6)** — optional bundle-level `chain_head` sequence,
     receipt ID, and digest commitment (`head_mismatch`), plus optional
     `anchored` validation (`head_anchor_invalid` / `head_anchor_missing`).
-13. **Negative scope & contradiction gating (0.6/0.7)** — optional
+13. **Negative scope & contradiction gating (0.6; pre-wired for 0.7 candidate)** — optional
     `body.negative_scope` (`unchecked[]`, `claims[]`). Rejects
     `unchecked` entries asserting verified statuses or `claims` marked
-    `verified` that contradict `unchecked` (`claim_contradiction`), and
-    requires resolving `proof_ref` against a verified receipt digest or
-    `anchors[].hash` with non-empty `anchor` metadata
-    (`unbacked_verification_claim`). Records valid `unchecked` items in
-    `summary.unobservable_claims`.
-14. **Cross-layer anchors (0.6/0.7)** — optional `cross_layer_anchors[]` on
+    `verified` that contradict `unchecked` (`claim_contradiction`, evaluated
+    across all issuers fail-closed). Requires `proof_ref` to resolve to an
+    `anchors[].hash` entry with non-empty `anchor` metadata or a **distinct**
+    signature-verified receipt digest (self-backing rejected unless anchored;
+    `unbacked_verification_claim`). Records valid `unchecked` items in
+    `summary.unobservable_claims`. Structural resolution only — cryptographic
+    anchor proof verification lives in `anchor.py` / `scitt_cose.py` /
+    `verification.py` / `pacmi.py`. `continuity-receipt/0.7` is not yet in
+    `SUPPORTED_SPECS`.
+14. **Cross-layer anchors (0.6; pre-wired for 0.7 candidate)** — optional `cross_layer_anchors[]` on
     bundle or receipt `body` (`anchor_invalid` on malformed entries).
     `binding_mode == "declared_only"` records `summary.unobservable_anchors`
     (and `cross_layer_anchor_unverified:<layer>:<ref>` under
     `--require-anchor`); `proof_attached` / `verifier_receipt_bound` require a
-    resolving `proof_ref` (`unbacked_verification_claim`).
-15. **Causal relations (0.6/0.7)** — optional `body.causal_relations[]`
+    resolving `proof_ref` (same non-self-backing rule for receipt-level
+    entries; `unbacked_verification_claim`).
+15. **Causal relations (0.6; pre-wired for 0.7 candidate)** — optional `body.causal_relations[]`
     (`malformed` on invalid shape). Emits `relation_unknown:<ref>`
     (`INSUFFICIENT_EVIDENCE`) when `relation == "unknown"` or when a
     `parent`/`supersedes` ref is absent from prior receipt digests.

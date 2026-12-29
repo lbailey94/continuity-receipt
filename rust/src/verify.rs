@@ -38,6 +38,7 @@ pub const RECORD_TYPES: [&str; 11] = [
 ];
 
 const ANCHOR_TYPES: [&str; 4] = ["opentimestamps", "public-chain", "scitt", "custom"];
+// Pre-wired for 0.7 candidate; SUPPORTED_SPECS activates 0.1-0.6 only.
 const OBS_SPECS: [&str; 2] = ["continuity-receipt/0.6", "continuity-receipt/0.7"];
 const PROVENANCE_PREFIXES: [&str; 2] = ["sha256:", "merkle-sha256:"];
 /// 0.4: record types an `agreement.accept` binds.
@@ -982,8 +983,16 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
     if stopped(&result, fail_fast) {
         return finish_result(result, options, Some(receipts), eval_valid);
     }
-    let backed_refs = collect_backed_refs(bundle_object, receipts, &receipt_digests, &sig_verified);
-    check_negative_scope(&mut result, receipts, &backed_refs, fail_fast);
+    let (sig_refs, anchor_refs) =
+        collect_backed_refs(bundle_object, receipts, &receipt_digests, &sig_verified);
+    check_negative_scope(
+        &mut result,
+        receipts,
+        &receipt_digests,
+        &sig_refs,
+        &anchor_refs,
+        fail_fast,
+    );
     if stopped(&result, fail_fast) {
         return finish_result(result, options, Some(receipts), eval_valid);
     }
@@ -991,8 +1000,10 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
         &mut result,
         bundle_object,
         receipts,
+        &receipt_digests,
         options.require_anchor,
-        &backed_refs,
+        &sig_refs,
+        &anchor_refs,
         fail_fast,
     );
     if stopped(&result, fail_fast) {
@@ -2299,12 +2310,24 @@ fn collect_backed_refs(
     receipts: &[Value],
     receipt_digests: &[Option<String>],
     sig_verified: &[bool],
-) -> BTreeSet<String> {
-    let mut backed = BTreeSet::new();
-    for (index, digest_opt) in receipt_digests.iter().enumerate() {
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut sig_refs = BTreeSet::new();
+    let mut anchor_refs = BTreeSet::new();
+    let mut by_id_digest: BTreeMap<&str, &str> = BTreeMap::new();
+    for (index, receipt_val) in receipts.iter().enumerate() {
+        let digest_opt = receipt_digests.get(index).and_then(|d| d.as_deref());
+        if let Some(rid) = receipt_val
+            .as_object()
+            .and_then(|o| o.get("receipt_id"))
+            .and_then(Value::as_str)
+        {
+            if let Some(digest) = digest_opt {
+                by_id_digest.insert(rid, digest);
+            }
+        }
         if sig_verified.get(index).copied().unwrap_or(false) {
             if let Some(digest) = digest_opt {
-                backed.insert(digest.clone());
+                sig_refs.insert(digest.to_string());
             }
         }
     }
@@ -2313,11 +2336,10 @@ fn collect_backed_refs(
             let Some(anchor_obj) = anchor.as_object() else {
                 continue;
             };
-            let target = anchor_obj.get("target");
-            let Some(target_receipt) = find_receipt_by_id(receipts, target) else {
+            let Some(target_id) = anchor_obj.get("target").and_then(Value::as_str) else {
                 continue;
             };
-            let Ok(digest) = receipt_digest(target_receipt) else {
+            let Some(digest) = by_id_digest.get(target_id).copied() else {
                 continue;
             };
             let hash_matches = anchor_obj
@@ -2335,17 +2357,37 @@ fn collect_backed_refs(
                             .is_some_and(|name| ANCHOR_TYPES.contains(&name))
                 });
             if hash_matches && meta_ok {
-                backed.insert(digest);
+                anchor_refs.insert(digest.to_string());
             }
         }
     }
-    backed
+    (sig_refs, anchor_refs)
+}
+
+fn is_backed_ref(
+    proof_ref: Option<&str>,
+    self_digest: Option<&str>,
+    sig_refs: &BTreeSet<String>,
+    anchor_refs: &BTreeSet<String>,
+) -> bool {
+    let Some(r) = proof_ref.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if anchor_refs.contains(r) {
+        return true;
+    }
+    if self_digest.is_some_and(|d| d == r) {
+        return false;
+    }
+    sig_refs.contains(r)
 }
 
 fn check_negative_scope(
     result: &mut VerifyResult,
     receipts: &[Value],
-    backed_refs: &BTreeSet<String>,
+    receipt_digests: &[Option<String>],
+    sig_refs: &BTreeSet<String>,
+    anchor_refs: &BTreeSet<String>,
     fail_fast: bool,
 ) {
     let mut all_unchecked_items: BTreeSet<String> = BTreeSet::new();
@@ -2452,7 +2494,11 @@ fn check_negative_scope(
         }
     }
 
-    for receipt in receipts.iter().filter_map(Value::as_object) {
+    for (index, receipt_val) in receipts.iter().enumerate() {
+        let Some(receipt) = receipt_val.as_object() else {
+            continue;
+        };
+        let self_digest = receipt_digests.get(index).and_then(|d| d.as_deref());
         if !is_obs_spec(receipt.get("spec")) {
             continue;
         }
@@ -2541,10 +2587,12 @@ fn check_negative_scope(
                         return;
                     }
                 } else {
-                    let backed = proof_ref_val
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .is_some_and(|s| backed_refs.contains(s));
+                    let backed = is_backed_ref(
+                        proof_ref_val.and_then(Value::as_str),
+                        self_digest,
+                        sig_refs,
+                        anchor_refs,
+                    );
                     if !backed {
                         fatal(
                             result,
@@ -2573,13 +2621,15 @@ fn check_cross_layer_anchors(
     result: &mut VerifyResult,
     bundle: &Map<String, Value>,
     receipts: &[Value],
+    receipt_digests: &[Option<String>],
     require_anchor: bool,
-    backed_refs: &BTreeSet<String>,
+    sig_refs: &BTreeSet<String>,
+    anchor_refs: &BTreeSet<String>,
     fail_fast: bool,
 ) {
     let mut unobservable_anchors: Vec<String> = Vec::new();
 
-    let mut check_entries = |entries_val: &Value, rid: Option<&Value>| -> bool {
+    let mut check_entries = |entries_val: &Value, rid: Option<&Value>, self_digest: Option<&str>| -> bool {
         let Some(entries) = entries_val.as_array() else {
             fatal(
                 result,
@@ -2686,10 +2736,12 @@ fn check_cross_layer_anchors(
                         .push(format!("cross_layer_anchor_unverified:{layer}:{reference}"));
                 }
             } else {
-                let backed = proof_ref_val
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|s| backed_refs.contains(s));
+                let backed = is_backed_ref(
+                    proof_ref_val.and_then(Value::as_str),
+                    self_digest,
+                    sig_refs,
+                    anchor_refs,
+                );
                 if !backed {
                     fatal(
                         result,
@@ -2711,13 +2763,16 @@ fn check_cross_layer_anchors(
 
     if is_obs_spec(bundle.get("spec")) {
         if let Some(entries_val) = bundle.get("cross_layer_anchors").filter(|v| !v.is_null()) {
-            if !check_entries(entries_val, None) {
+            if !check_entries(entries_val, None, None) {
                 return;
             }
         }
     }
 
-    for receipt in receipts.iter().filter_map(Value::as_object) {
+    for (index, receipt_val) in receipts.iter().enumerate() {
+        let Some(receipt) = receipt_val.as_object() else {
+            continue;
+        };
         if !is_obs_spec(receipt.get("spec")) {
             continue;
         }
@@ -2725,7 +2780,8 @@ fn check_cross_layer_anchors(
             continue;
         };
         if let Some(entries_val) = body.get("cross_layer_anchors").filter(|v| !v.is_null()) {
-            if !check_entries(entries_val, receipt.get("receipt_id")) {
+            let self_digest = receipt_digests.get(index).and_then(|d| d.as_deref());
+            if !check_entries(entries_val, receipt.get("receipt_id"), self_digest) {
                 return;
             }
         }
