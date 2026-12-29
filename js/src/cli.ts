@@ -11,7 +11,10 @@ import { readFileSync } from "node:fs";
 import {
   MAX_BUNDLE_BYTES,
   RevocationError,
+  canonicalBytes,
+  isPlainObject,
   loadRevocationStatements,
+  sha256Prefixed,
   verifyBundle,
 } from "./index.js";
 
@@ -19,22 +22,50 @@ interface CliOptions {
   bundle: string;
   requireAnchor: boolean;
   revocations: string[];
+  expectedHead: string | null;
+}
+
+async function computeBundleHeadDigest(bundle: unknown): Promise<string | undefined> {
+  if (!isPlainObject(bundle)) return undefined;
+  const chainHead = bundle["chain_head"];
+  if (isPlainObject(chainHead) && typeof chainHead["digest"] === "string") {
+    return chainHead["digest"];
+  }
+  const receipts = bundle["receipts"];
+  if (!Array.isArray(receipts) || receipts.length === 0) return undefined;
+  const last = receipts[receipts.length - 1];
+  if (!isPlainObject(last)) return undefined;
+  const unsigned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(last)) {
+    if (key !== "sig") unsigned[key] = value;
+  }
+  try {
+    return await sha256Prefixed(canonicalBytes(unsigned));
+  } catch {
+    return undefined;
+  }
 }
 
 function usage(): string {
   return [
-    "usage: continuity-receipt-verify <bundle> [--require-anchor] [--revocations PATH|URL]...",
+    "usage: continuity-receipt-verify <bundle> [--require-anchor] [--revocations PATH|URL]... [--expected-head DIGEST]",
     "",
     "optional arguments:",
     "  --require-anchor        report PROVISIONAL when the bundle carries no anchor",
     "  --revocations PATH|URL  external revocation list (repeatable)",
+    "  --expected-head DIGEST  fail closed unless the bundle head matches this sha256 digest",
     "  --help                  show this help",
     "  --version               print the package version",
   ].join("\n");
 }
 
 function parseArgs(argv: string[]): CliOptions | null {
-  const options: CliOptions = { bundle: "", requireAnchor: false, revocations: [] };
+  const options: CliOptions = {
+    bundle: "",
+    requireAnchor: false,
+    revocations: [],
+    expectedHead: null,
+  };
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index] as string;
     if (arg === "--help" || arg === "-h") {
@@ -48,6 +79,20 @@ function parseArgs(argv: string[]): CliOptions | null {
     }
     if (arg === "--require-anchor") {
       options.requireAnchor = true;
+      continue;
+    }
+    if (arg.startsWith("--expected-head=")) {
+      options.expectedHead = arg.slice("--expected-head=".length);
+      continue;
+    }
+    if (arg === "--expected-head") {
+      const value = argv[++index];
+      if (value === undefined) {
+        process.stderr.write("error: --expected-head requires a value\n");
+        process.exitCode = 2;
+        return null;
+      }
+      options.expectedHead = value;
       continue;
     }
     if (arg === "--revocations") {
@@ -153,8 +198,36 @@ async function main(argv: string[]): Promise<number> {
     requireAnchor: options.requireAnchor,
     externalRevocations: external,
   });
-  process.stdout.write(JSON.stringify(result.asDict(), null, 2) + "\n");
-  return result.verdict === "TRUSTED" ? 0 : 1;
+  const output: Record<string, unknown> = result.asDict() as Record<string, unknown>;
+  let headOk = true;
+  if (options.expectedHead !== null) {
+    const expectedRaw = options.expectedHead;
+    const normExpected = expectedRaw.startsWith("sha256:")
+      ? expectedRaw
+      : `sha256:${expectedRaw}`;
+    const isValidHex =
+      normExpected.length === 71 && /^[0-9a-fA-F]{64}$/.test(normExpected.slice(7));
+    const actual = await computeBundleHeadDigest(bundle);
+    if (!isValidHex || actual !== normExpected.toLowerCase()) {
+      headOk = false;
+      output["verdict"] = "UNTRUSTED_HEAD_MISMATCH";
+      const errs = Array.isArray(output["errors"]) ? (output["errors"] as unknown[]) : [];
+      errs.push({
+        code: "expected_head_mismatch",
+        detail: `expected head ${normExpected}, got ${actual ?? "<none>"}`,
+      });
+      output["errors"] = errs;
+    }
+    const summary = output["summary"];
+    if (isPlainObject(summary)) {
+      summary["expected_head_match"] = headOk;
+      if (actual !== undefined) {
+        summary["actual_head_digest"] = actual;
+      }
+    }
+  }
+  process.stdout.write(JSON.stringify(output, null, 2) + "\n");
+  return headOk && result.verdict === "TRUSTED" ? 0 : 1;
 }
 
 main(process.argv.slice(2)).then(

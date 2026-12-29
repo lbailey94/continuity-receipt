@@ -1457,6 +1457,27 @@ def _finish(result: VerifyResult) -> VerifyResult:
     return result
 
 
+def _compute_bundle_head_digest(bundle) -> str | None:
+    if not isinstance(bundle, dict):
+        return None
+    chain_head = bundle.get("chain_head")
+    if isinstance(chain_head, dict):
+        digest = chain_head.get("digest")
+        if isinstance(digest, str):
+            return digest
+    receipts = bundle.get("receipts")
+    if not isinstance(receipts, list) or not receipts:
+        return None
+    last = receipts[-1]
+    if not isinstance(last, dict):
+        return None
+    unsigned = {key: value for key, value in last.items() if key != "sig"}
+    try:
+        return sha256_prefixed(canonical_bytes(unsigned))
+    except (TypeError, ValueError):
+        return None
+
+
 def main(argv=None) -> int:
     import argparse
 
@@ -1482,6 +1503,12 @@ def main(argv=None) -> int:
         default=None,
         metavar="PATH|URL",
         help="external revocation list (repeatable; REVOCATION_DISTRIBUTION.md)",
+    )
+    parser.add_argument(
+        "--expected-head",
+        default=None,
+        metavar="DIGEST",
+        help="fail closed unless the bundle head matches this sha256 digest (bare hex or sha256:...)",
     )
     args = parser.parse_args(argv)
 
@@ -1563,8 +1590,36 @@ def main(argv=None) -> int:
         fail_fast=args.fail_fast,
         eval_time=args.eval_time,
     )
-    print(json.dumps(result.as_dict(), indent=2))
-    return 0 if result.verdict == "TRUSTED" else 1
+    output = result.as_dict()
+    head_ok = True
+    if args.expected_head is not None:
+        expected_raw = args.expected_head
+        norm_expected = (
+            expected_raw if expected_raw.startswith("sha256:") else f"sha256:{expected_raw}"
+        )
+        is_valid_hex = len(norm_expected) == 71 and all(
+            ch in "0123456789abcdefABCDEF" for ch in norm_expected[7:]
+        )
+        actual = _compute_bundle_head_digest(bundle)
+        if not is_valid_hex or actual != norm_expected.lower():
+            head_ok = False
+            output["verdict"] = "UNTRUSTED_HEAD_MISMATCH"
+            output.setdefault("errors", []).append(
+                {
+                    "code": "expected_head_mismatch",
+                    "detail": (
+                        f"expected head {norm_expected}, got "
+                        f"{actual if actual is not None else '<none>'}"
+                    ),
+                }
+            )
+        summary = output.get("summary")
+        if isinstance(summary, dict):
+            summary["expected_head_match"] = head_ok
+            if actual is not None:
+                summary["actual_head_digest"] = actual
+    print(json.dumps(output, indent=2))
+    return 0 if (head_ok and result.verdict == "TRUSTED") else 1
 
 
 if __name__ == "__main__":
