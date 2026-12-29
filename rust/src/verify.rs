@@ -23,6 +23,14 @@ pub const SUPPORTED_SPECS: [&str; 6] = [
     "continuity-receipt/0.5",
     "continuity-receipt/0.6",
 ];
+pub const ASSURANCE_PROFILE_1_0: &str = "CPR-Assurance/1.0";
+pub const SIGNATURE_MEANINGS: [&str; 5] = [
+    "authored",
+    "reviewed",
+    "approved",
+    "amended",
+    "redacted",
+];
 pub const RECORD_TYPES: [&str; 11] = [
     "session.pass.created",
     "task.decision",
@@ -952,6 +960,10 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
     if stopped(&result, fail_fast) {
         return finish_result(result, options, Some(receipts), eval_valid);
     }
+    check_assurance_authority_binding(&mut result, bundle_object, receipts, fail_fast);
+    if stopped(&result, fail_fast) {
+        return finish_result(result, options, Some(receipts), eval_valid);
+    }
     check_redactions(
         &mut result,
         receipts,
@@ -1444,6 +1456,461 @@ fn check_authority(result: &mut VerifyResult, receipts: &[Value], fail_fast: boo
                 "authority_unreferenced:{}",
                 grant.get("receipt_id").and_then(Value::as_str).unwrap_or("")
             ));
+        }
+    }
+}
+
+fn valid_binary_digest(value: Option<&Value>) -> bool {
+    let Some(s) = value.and_then(Value::as_str) else {
+        return false;
+    };
+    let (prefix, hex_len) = if s.starts_with("sha256:") {
+        ("sha256:", 64)
+    } else if s.starts_with("sha384:") {
+        ("sha384:", 96)
+    } else if s.starts_with("sha512:") {
+        ("sha512:", 128)
+    } else {
+        return false;
+    };
+    let rest = &s[prefix.len()..];
+    rest.len() == hex_len
+        && rest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_signature_meaning(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|s| SIGNATURE_MEANINGS.contains(&s))
+}
+
+fn extract_actor_keys(
+    result: &mut VerifyResult,
+    actor: &Map<String, Value>,
+    label: &str,
+    receipt_id: Option<&Value>,
+    fail_fast: bool,
+) -> BTreeSet<String> {
+    let mut keys_found = BTreeSet::new();
+    for field in ["key_id", "public_key"] {
+        if let Some(val) = actor.get(field) {
+            if !val.is_null() {
+                match val.as_str() {
+                    Some(s) if !s.is_empty() => {
+                        keys_found.insert(s.to_string());
+                    }
+                    _ => {
+                        fatal(
+                            result,
+                            "malformed",
+                            format!("{label}.{field} must be a non-empty string"),
+                            receipt_id,
+                        );
+                        if stopped(result, fail_fast) {
+                            return keys_found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if keys_found.is_empty() {
+        fatal(
+            result,
+            "malformed",
+            format!("{label} requires key_id or public_key"),
+            receipt_id,
+        );
+    }
+    keys_found
+}
+
+fn validate_workload_actor(
+    result: &mut VerifyResult,
+    value: &Value,
+    label: &str,
+    receipt_id: Option<&Value>,
+    fail_fast: bool,
+) -> BTreeSet<String> {
+    let Some(actor) = value.as_object() else {
+        fatal(
+            result,
+            "malformed",
+            format!("{label} must be an object"),
+            receipt_id,
+        );
+        return BTreeSet::new();
+    };
+    let keys_found = extract_actor_keys(result, actor, label, receipt_id, fail_fast);
+    if stopped(result, fail_fast) {
+        return keys_found;
+    }
+    if !valid_binary_digest(actor.get("binary_digest")) {
+        fatal(
+            result,
+            "malformed",
+            format!("{label}.binary_digest missing or invalid hash digest"),
+            receipt_id,
+        );
+    }
+    keys_found
+}
+
+fn validate_human_authority(
+    result: &mut VerifyResult,
+    value: &Value,
+    label: &str,
+    receipt_id: Option<&Value>,
+    fail_fast: bool,
+) -> BTreeSet<String> {
+    let Some(actor) = value.as_object() else {
+        fatal(
+            result,
+            "malformed",
+            format!("{label} must be an object"),
+            receipt_id,
+        );
+        return BTreeSet::new();
+    };
+    extract_actor_keys(result, actor, label, receipt_id, fail_fast)
+}
+
+fn validate_authority_binding_obj(
+    result: &mut VerifyResult,
+    value: &Value,
+    label: &str,
+    receipt_id: Option<&Value>,
+    known_workload_keys: &mut BTreeSet<String>,
+    fail_fast: bool,
+) {
+    let Some(binding) = value.as_object() else {
+        fatal(
+            result,
+            "malformed",
+            format!("{label} must be an object"),
+            receipt_id,
+        );
+        return;
+    };
+    let w_keys = match binding.get("workload_actor") {
+        Some(w) => {
+            let k = validate_workload_actor(
+                result,
+                w,
+                &format!("{label}.workload_actor"),
+                receipt_id,
+                fail_fast,
+            );
+            known_workload_keys.extend(k.iter().cloned());
+            k
+        }
+        None => {
+            fatal(
+                result,
+                "malformed",
+                format!("{label} missing workload_actor"),
+                receipt_id,
+            );
+            BTreeSet::new()
+        }
+    };
+    if stopped(result, fail_fast) {
+        return;
+    }
+    let h_keys = match binding.get("human_authority") {
+        Some(h) => validate_human_authority(
+            result,
+            h,
+            &format!("{label}.human_authority"),
+            receipt_id,
+            fail_fast,
+        ),
+        None => {
+            fatal(
+                result,
+                "malformed",
+                format!("{label} missing human_authority"),
+                receipt_id,
+            );
+            BTreeSet::new()
+        }
+    };
+    if stopped(result, fail_fast) {
+        return;
+    }
+    if !valid_signature_meaning(binding.get("signature_meaning")) {
+        fatal(
+            result,
+            "malformed",
+            format!(
+                "{label}.signature_meaning invalid: {}",
+                py_repr(binding.get("signature_meaning"))
+            ),
+            receipt_id,
+        );
+        if stopped(result, fail_fast) {
+            return;
+        }
+    }
+    if !w_keys.is_empty() && !h_keys.is_empty() && w_keys.intersection(&h_keys).next().is_some() {
+        fatal(
+            result,
+            "authority_agent_mismatch",
+            format!("{label}.human_authority cannot reuse workload_actor key"),
+            receipt_id,
+        );
+    }
+}
+
+fn validate_review_gates_list(
+    result: &mut VerifyResult,
+    value: &Value,
+    label: &str,
+    receipt_id: Option<&Value>,
+    known_workload_keys: &mut BTreeSet<String>,
+    fail_fast: bool,
+) {
+    let Some(gates) = value.as_array().filter(|arr| !arr.is_empty()) else {
+        fatal(
+            result,
+            "malformed",
+            format!("{label} must be a non-empty array"),
+            receipt_id,
+        );
+        return;
+    };
+    for (idx, gate_val) in gates.iter().enumerate() {
+        let g_label = format!("{label}[{idx}]");
+        let Some(gate) = gate_val.as_object() else {
+            fatal(
+                result,
+                "malformed",
+                format!("{g_label} must be an object"),
+                receipt_id,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+            continue;
+        };
+        if let Some(gid) = gate.get("gate_id") {
+            if !gid.is_null() && !gid.as_str().is_some_and(|s| !s.is_empty()) {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("{g_label}.gate_id must be a non-empty string"),
+                    receipt_id,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+            }
+        }
+        if let Some(reviewed_at) = gate.get("reviewed_at") {
+            if !reviewed_at.is_null()
+                && !reviewed_at
+                    .as_str()
+                    .is_some_and(|s| parse_timestamp(s).is_some())
+            {
+                fatal(
+                    result,
+                    "malformed",
+                    format!(
+                        "{g_label}.reviewed_at not RFC 3339 UTC: {}",
+                        py_repr(Some(reviewed_at))
+                    ),
+                    receipt_id,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+            }
+        }
+        let mut local_w_keys = BTreeSet::new();
+        if let Some(w) = gate.get("workload_actor") {
+            if !w.is_null() {
+                local_w_keys = validate_workload_actor(
+                    result,
+                    w,
+                    &format!("{g_label}.workload_actor"),
+                    receipt_id,
+                    fail_fast,
+                );
+                known_workload_keys.extend(local_w_keys.iter().cloned());
+                if stopped(result, fail_fast) {
+                    return;
+                }
+            }
+        }
+        let h_keys = match gate.get("human_authority") {
+            Some(h) => validate_human_authority(
+                result,
+                h,
+                &format!("{g_label}.human_authority"),
+                receipt_id,
+                fail_fast,
+            ),
+            None => {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("{g_label} missing human_authority"),
+                    receipt_id,
+                );
+                BTreeSet::new()
+            }
+        };
+        if stopped(result, fail_fast) {
+            return;
+        }
+        if !valid_signature_meaning(gate.get("signature_meaning")) {
+            fatal(
+                result,
+                "malformed",
+                format!(
+                    "{g_label}.signature_meaning invalid: {}",
+                    py_repr(gate.get("signature_meaning"))
+                ),
+                receipt_id,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
+        if !h_keys.is_empty()
+            && (h_keys.intersection(&local_w_keys).next().is_some()
+                || h_keys.intersection(known_workload_keys).next().is_some())
+        {
+            fatal(
+                result,
+                "authority_agent_mismatch",
+                format!("{g_label}.human_authority cannot reuse workload_actor key"),
+                receipt_id,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
+    }
+}
+
+fn check_assurance_authority_binding(
+    result: &mut VerifyResult,
+    bundle_object: &Map<String, Value>,
+    receipts: &[Value],
+    fail_fast: bool,
+) {
+    let profile_val = bundle_object
+        .get("assurance_profile")
+        .filter(|v| !v.is_null());
+    if let Some(p) = profile_val {
+        if p.as_str() != Some(ASSURANCE_PROFILE_1_0) {
+            fatal(
+                result,
+                "version_unsupported",
+                format!("assurance_profile={}", py_repr(Some(p))),
+                None,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
+    }
+
+    let bundle_binding = bundle_object
+        .get("authority_binding")
+        .filter(|v| !v.is_null());
+    let bundle_gates = bundle_object
+        .get("review_gates")
+        .filter(|v| !v.is_null());
+    let receipt_entries: Vec<&Map<String, Value>> = receipts
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|r| {
+            r.get("authority_binding").is_some_and(|v| !v.is_null())
+                || r.get("review_gates").is_some_and(|v| !v.is_null())
+        })
+        .collect();
+
+    if profile_val.is_none()
+        && bundle_binding.is_none()
+        && bundle_gates.is_none()
+        && receipt_entries.is_empty()
+    {
+        return;
+    }
+
+    if profile_val.and_then(Value::as_str) == Some(ASSURANCE_PROFILE_1_0)
+        && bundle_binding.is_none()
+        && bundle_gates.is_none()
+        && receipt_entries.is_empty()
+    {
+        fatal(
+            result,
+            "malformed",
+            "CPR-Assurance/1.0 requires authority_binding or review_gates",
+            None,
+        );
+        return;
+    }
+
+    let mut bundle_workload_keys = BTreeSet::new();
+    if let Some(binding) = bundle_binding {
+        validate_authority_binding_obj(
+            result,
+            binding,
+            "authority_binding",
+            None,
+            &mut bundle_workload_keys,
+            fail_fast,
+        );
+        if stopped(result, fail_fast) {
+            return;
+        }
+    }
+    if let Some(gates) = bundle_gates {
+        validate_review_gates_list(
+            result,
+            gates,
+            "review_gates",
+            None,
+            &mut bundle_workload_keys,
+            fail_fast,
+        );
+        if stopped(result, fail_fast) {
+            return;
+        }
+    }
+    for r in receipt_entries {
+        let rid = r.get("receipt_id");
+        let mut receipt_workload_keys = bundle_workload_keys.clone();
+        if let Some(binding) = r.get("authority_binding").filter(|v| !v.is_null()) {
+            validate_authority_binding_obj(
+                result,
+                binding,
+                "authority_binding",
+                rid,
+                &mut receipt_workload_keys,
+                fail_fast,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
+        if let Some(gates) = r.get("review_gates").filter(|v| !v.is_null()) {
+            validate_review_gates_list(
+                result,
+                gates,
+                "review_gates",
+                rid,
+                &mut receipt_workload_keys,
+                fail_fast,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
         }
     }
 }

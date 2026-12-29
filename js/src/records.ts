@@ -15,6 +15,26 @@ export const SUPPORTED_SPECS: readonly string[] = [
   "continuity-receipt/0.6",
 ];
 
+export const ASSURANCE_PROFILE_1_0 = "CPR-Assurance/1.0";
+
+export const SIGNATURE_MEANINGS: readonly string[] = [
+  "authored",
+  "reviewed",
+  "approved",
+  "amended",
+  "redacted",
+];
+
+const BINARY_DIGEST_RE = /^(sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128})$/;
+
+export function validateSignatureMeaning(value: unknown): value is string {
+  return typeof value === "string" && SIGNATURE_MEANINGS.includes(value);
+}
+
+export function validateBinaryDigest(value: unknown): value is string {
+  return typeof value === "string" && BINARY_DIGEST_RE.test(value);
+}
+
 export const RECORD_TYPES: readonly string[] = [
   "session.pass.created",
   "task.decision",
