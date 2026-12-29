@@ -1,22 +1,39 @@
-//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH> ...]`.
+//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH> ...] [--expected-head <DIGEST>]`.
 //!
 //! Prints the same JSON shape as `python3 -m continuity_receipt.verify` and
 //! exits `0` iff the verdict is `TRUSTED`, else `1`.
 
 use std::process::ExitCode;
 
+use continuity_receipt::canon::{canonical_bytes, sha256_prefixed};
 use continuity_receipt::revocations::load_and_merge;
 use continuity_receipt::strict_json;
 use continuity_receipt::verify::{verify_bundle_with_options, VerifyOptions, VerifyResult};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH>]";
+const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH>] [--expected-head <DIGEST>]";
+
+fn compute_bundle_head_digest(bundle: &Value) -> Option<String> {
+    if let Some(digest) = bundle
+        .get("chain_head")
+        .and_then(|v| v.get("digest"))
+        .and_then(Value::as_str)
+    {
+        return Some(digest.to_string());
+    }
+    let last = bundle.get("receipts")?.as_array()?.last()?.as_object()?;
+    let mut unsigned = last.clone();
+    unsigned.remove("sig");
+    let bytes = canonical_bytes(&Value::Object(unsigned)).ok()?;
+    Some(sha256_prefixed(&bytes))
+}
 
 fn main() -> ExitCode {
     let mut bundle_path: Option<String> = None;
     let mut require_anchor = false;
     let mut fail_fast = false;
     let mut eval_time: Option<String> = None;
+    let mut expected_head: Option<String> = None;
     let mut revocation_paths: Vec<String> = Vec::new();
 
     let mut args = std::env::args().skip(1);
@@ -27,6 +44,10 @@ fn main() -> ExitCode {
         }
         if let Some(value) = argument.strip_prefix("--revocations=") {
             revocation_paths.push(value.to_string());
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--expected-head=") {
+            expected_head = Some(value.to_string());
             continue;
         }
         match argument.as_str() {
@@ -40,6 +61,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 eval_time = Some(value);
+            }
+            "--expected-head" => {
+                let Some(value) = args.next() else {
+                    eprintln!(
+                        "continuity-receipt-verify: error: --expected-head needs a value\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                };
+                expected_head = Some(value);
             }
             "--revocations" => {
                 let Some(value) = args.next() else {
@@ -140,8 +170,51 @@ fn main() -> ExitCode {
             external_revocations: external.as_deref(),
         },
     );
-    print_result(&result);
-    if result.verdict() == "TRUSTED" {
+    let mut output = result.as_dict();
+    let mut head_ok = true;
+    if let Some(expected_raw) = expected_head.as_deref() {
+        let norm_expected = if expected_raw.starts_with("sha256:") {
+            expected_raw.to_string()
+        } else {
+            format!("sha256:{expected_raw}")
+        };
+        let is_valid_hex = norm_expected.len() == 71
+            && norm_expected[7..].bytes().all(|b| b.is_ascii_hexdigit());
+        let actual = compute_bundle_head_digest(&bundle);
+        if !is_valid_hex || actual.as_deref() != Some(norm_expected.to_ascii_lowercase().as_str()) {
+            head_ok = false;
+            if let Some(obj) = output.as_object_mut() {
+                obj.insert(
+                    "verdict".to_string(),
+                    Value::String("UNTRUSTED_HEAD_MISMATCH".to_string()),
+                );
+                let errs = obj
+                    .entry("errors".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = errs.as_array_mut() {
+                    arr.push(json!({
+                        "code": "expected_head_mismatch",
+                        "detail": format!(
+                            "expected head {norm_expected}, got {}",
+                            actual.as_deref().unwrap_or("<none>")
+                        ),
+                    }));
+                }
+            }
+        }
+        if let Some(summary) = output
+            .as_object_mut()
+            .and_then(|o| o.get_mut("summary"))
+            .and_then(Value::as_object_mut)
+        {
+            summary.insert("expected_head_match".to_string(), Value::Bool(head_ok));
+            if let Some(a) = actual {
+                summary.insert("actual_head_digest".to_string(), Value::String(a));
+            }
+        }
+    }
+    print_json(&output);
+    if head_ok && result.verdict() == "TRUSTED" {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
