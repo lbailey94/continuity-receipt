@@ -96,6 +96,19 @@
       "items": {
         "$ref": "#/$defs/cross_layer_anchor"
       }
+    },
+    "assurance_profile": {
+      "const": "CPR-Assurance/1.0"
+    },
+    "authority_binding": {
+      "$ref": "#/$defs/authority_binding"
+    },
+    "review_gates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/review_gate"
+      }
     }
   },
   "additionalProperties": true,
@@ -249,6 +262,16 @@
           },
           "minItems": 1,
           "description": "Optional dual-signature array for classical + post-quantum (e.g. ed25519 + ml-dsa-87) rotation."
+        },
+        "authority_binding": {
+          "$ref": "#/$defs/authority_binding"
+        },
+        "review_gates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/review_gate"
+          }
         }
       },
       "additionalProperties": true,
@@ -1341,6 +1364,120 @@
             "supersedes",
             "unknown"
           ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "signature_meaning": {
+      "type": "string",
+      "enum": [
+        "authored",
+        "reviewed",
+        "approved",
+        "amended",
+        "redacted"
+      ]
+    },
+    "workload_actor": {
+      "type": "object",
+      "required": [
+        "binary_digest"
+      ],
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "binary_digest": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "key_id"
+          ]
+        },
+        {
+          "required": [
+            "public_key"
+          ]
+        }
+      ],
+      "additionalProperties": true
+    },
+    "human_authority": {
+      "type": "object",
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "key_id"
+          ]
+        },
+        {
+          "required": [
+            "public_key"
+          ]
+        }
+      ],
+      "additionalProperties": true
+    },
+    "authority_binding": {
+      "type": "object",
+      "required": [
+        "workload_actor",
+        "human_authority",
+        "signature_meaning"
+      ],
+      "properties": {
+        "workload_actor": {
+          "$ref": "#/$defs/workload_actor"
+        },
+        "human_authority": {
+          "$ref": "#/$defs/human_authority"
+        },
+        "signature_meaning": {
+          "$ref": "#/$defs/signature_meaning"
+        }
+      },
+      "additionalProperties": true
+    },
+    "review_gate": {
+      "type": "object",
+      "required": [
+        "human_authority",
+        "signature_meaning"
+      ],
+      "properties": {
+        "gate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workload_actor": {
+          "$ref": "#/$defs/workload_actor"
+        },
+        "human_authority": {
+          "$ref": "#/$defs/human_authority"
+        },
+        "signature_meaning": {
+          "$ref": "#/$defs/signature_meaning"
+        },
+        "reviewed_at": {
+          "$ref": "#/$defs/timestamp"
         }
       },
       "additionalProperties": true

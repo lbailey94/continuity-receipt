@@ -18,6 +18,7 @@ import {
 } from "./canon.js";
 import { verifyEd25519 } from "./keys.js";
 import {
+  ASSURANCE_PROFILE_1_0,
   attestationView,
   parseTimestamp,
   RECORD_TYPES,
@@ -25,6 +26,8 @@ import {
   requiredFields,
   SUPPORTED_SPECS,
   unsignedView,
+  validateBinaryDigest,
+  validateSignatureMeaning,
   validateTimestamp,
 } from "./records.js";
 import { mergeStatements, verifyStatements } from "./revocations.js";
@@ -336,6 +339,7 @@ export async function verifyBundle(
   checkCrossRecord(result, wellFormed);
   await checkAgreements(result, wellFormed);
   await checkAuthority(result, wellFormed);
+  checkAssuranceAuthorityBinding(result, bundle, wellFormed);
   await checkRedactions(result, wellFormed, disclosureMap ?? {});
   await checkAttestations(result, wellFormed);
   checkProvenance(result, wellFormed);
@@ -936,6 +940,285 @@ async function checkAuthority(result: VerifyResult, receipts: Receipt[]): Promis
     if (!referenced.has(digest)) {
       result.provisional_reasons.push(
         `authority_unreferenced:${String(grant["receipt_id"] ?? null)}`,
+      );
+    }
+  }
+}
+
+function extractActorKeys(
+  actor: Record<string, unknown>,
+  label: string,
+  result: VerifyResult,
+  rid: unknown,
+): Set<string> {
+  const keysFound = new Set<string>();
+  for (const field of ["key_id", "public_key"]) {
+    if (field in actor && actor[field] !== undefined && actor[field] !== null) {
+      const val = actor[field];
+      if (typeof val !== "string" || val === "") {
+        fatal(result, "malformed", `${label}.${field} must be a non-empty string`, rid);
+      } else {
+        keysFound.add(val);
+      }
+    }
+  }
+  if (keysFound.size === 0) {
+    fatal(result, "malformed", `${label} requires key_id or public_key`, rid);
+  }
+  return keysFound;
+}
+
+function validateWorkloadActor(
+  actor: unknown,
+  label: string,
+  result: VerifyResult,
+  rid: unknown,
+): Set<string> {
+  if (!isPlainObject(actor)) {
+    fatal(result, "malformed", `${label} must be an object`, rid);
+    return new Set();
+  }
+  const keysFound = extractActorKeys(actor, label, result, rid);
+  if (!validateBinaryDigest(actor["binary_digest"])) {
+    fatal(result, "malformed", `${label}.binary_digest missing or invalid hash digest`, rid);
+  }
+  return keysFound;
+}
+
+function validateHumanAuthority(
+  actor: unknown,
+  label: string,
+  result: VerifyResult,
+  rid: unknown,
+): Set<string> {
+  if (!isPlainObject(actor)) {
+    fatal(result, "malformed", `${label} must be an object`, rid);
+    return new Set();
+  }
+  return extractActorKeys(actor, label, result, rid);
+}
+
+function hasIntersection(a: Set<string>, b: Set<string>): boolean {
+  for (const item of a) {
+    if (b.has(item)) return true;
+  }
+  return false;
+}
+
+function validateAuthorityBindingObj(
+  binding: unknown,
+  label: string,
+  result: VerifyResult,
+  rid: unknown,
+  knownWorkloadKeys: Set<string>,
+): void {
+  if (!isPlainObject(binding)) {
+    fatal(result, "malformed", `${label} must be an object`, rid);
+    return;
+  }
+  let wKeys = new Set<string>();
+  if (!("workload_actor" in binding)) {
+    fatal(result, "malformed", `${label} missing workload_actor`, rid);
+  } else {
+    wKeys = validateWorkloadActor(
+      binding["workload_actor"],
+      `${label}.workload_actor`,
+      result,
+      rid,
+    );
+    for (const k of wKeys) knownWorkloadKeys.add(k);
+  }
+  let hKeys = new Set<string>();
+  if (!("human_authority" in binding)) {
+    fatal(result, "malformed", `${label} missing human_authority`, rid);
+  } else {
+    hKeys = validateHumanAuthority(
+      binding["human_authority"],
+      `${label}.human_authority`,
+      result,
+      rid,
+    );
+  }
+  const meaning = binding["signature_meaning"];
+  if (!validateSignatureMeaning(meaning)) {
+    fatal(result, "malformed", `${label}.signature_meaning invalid: ${repr(meaning)}`, rid);
+  }
+  if (wKeys.size > 0 && hKeys.size > 0 && hasIntersection(wKeys, hKeys)) {
+    fatal(
+      result,
+      "authority_agent_mismatch",
+      `${label}.human_authority cannot reuse workload_actor key`,
+      rid,
+    );
+  }
+}
+
+function validateReviewGatesList(
+  gates: unknown,
+  label: string,
+  result: VerifyResult,
+  rid: unknown,
+  knownWorkloadKeys: Set<string>,
+): void {
+  if (!Array.isArray(gates) || gates.length === 0) {
+    fatal(result, "malformed", `${label} must be a non-empty array`, rid);
+    return;
+  }
+  for (let idx = 0; idx < gates.length; idx++) {
+    const gate = gates[idx];
+    const gLabel = `${label}[${idx}]`;
+    if (!isPlainObject(gate)) {
+      fatal(result, "malformed", `${gLabel} must be an object`, rid);
+      continue;
+    }
+    if ("gate_id" in gate && gate["gate_id"] !== undefined && gate["gate_id"] !== null) {
+      if (typeof gate["gate_id"] !== "string" || gate["gate_id"] === "") {
+        fatal(result, "malformed", `${gLabel}.gate_id must be a non-empty string`, rid);
+      }
+    }
+    if ("reviewed_at" in gate && gate["reviewed_at"] !== undefined && gate["reviewed_at"] !== null) {
+      if (!validateTimestamp(gate["reviewed_at"])) {
+        fatal(
+          result,
+          "malformed",
+          `${gLabel}.reviewed_at not RFC 3339 UTC: ${repr(gate["reviewed_at"])}`,
+          rid,
+        );
+      }
+    }
+    let localWKeys = new Set<string>();
+    if (
+      "workload_actor" in gate &&
+      gate["workload_actor"] !== undefined &&
+      gate["workload_actor"] !== null
+    ) {
+      localWKeys = validateWorkloadActor(
+        gate["workload_actor"],
+        `${gLabel}.workload_actor`,
+        result,
+        rid,
+      );
+      for (const k of localWKeys) knownWorkloadKeys.add(k);
+    }
+    let hKeys = new Set<string>();
+    if (!("human_authority" in gate)) {
+      fatal(result, "malformed", `${gLabel} missing human_authority`, rid);
+    } else {
+      hKeys = validateHumanAuthority(
+        gate["human_authority"],
+        `${gLabel}.human_authority`,
+        result,
+        rid,
+      );
+    }
+    const meaning = gate["signature_meaning"];
+    if (!validateSignatureMeaning(meaning)) {
+      fatal(result, "malformed", `${gLabel}.signature_meaning invalid: ${repr(meaning)}`, rid);
+    }
+    if (
+      hKeys.size > 0 &&
+      (hasIntersection(hKeys, localWKeys) || hasIntersection(hKeys, knownWorkloadKeys))
+    ) {
+      fatal(
+        result,
+        "authority_agent_mismatch",
+        `${gLabel}.human_authority cannot reuse workload_actor key`,
+        rid,
+      );
+    }
+  }
+}
+
+function checkAssuranceAuthorityBinding(
+  result: VerifyResult,
+  bundle: Record<string, unknown>,
+  receipts: Receipt[],
+): void {
+  const profile =
+    "assurance_profile" in bundle && bundle["assurance_profile"] !== undefined
+      ? bundle["assurance_profile"]
+      : null;
+  if (profile !== null && profile !== ASSURANCE_PROFILE_1_0) {
+    fatal(result, "version_unsupported", `assurance_profile=${repr(profile)}`, null);
+  }
+
+  const hasBundleBinding =
+    "authority_binding" in bundle &&
+    bundle["authority_binding"] !== undefined &&
+    bundle["authority_binding"] !== null;
+  const hasBundleGates =
+    "review_gates" in bundle &&
+    bundle["review_gates"] !== undefined &&
+    bundle["review_gates"] !== null;
+  const receiptEntries = receipts.filter(
+    (r) =>
+      ("authority_binding" in r &&
+        r["authority_binding"] !== undefined &&
+        r["authority_binding"] !== null) ||
+      ("review_gates" in r && r["review_gates"] !== undefined && r["review_gates"] !== null),
+  );
+
+  if (profile === null && !hasBundleBinding && !hasBundleGates && receiptEntries.length === 0) {
+    return;
+  }
+
+  if (
+    profile === ASSURANCE_PROFILE_1_0 &&
+    !hasBundleBinding &&
+    !hasBundleGates &&
+    receiptEntries.length === 0
+  ) {
+    fatal(
+      result,
+      "malformed",
+      "CPR-Assurance/1.0 requires authority_binding or review_gates",
+      null,
+    );
+    return;
+  }
+
+  const bundleWorkloadKeys = new Set<string>();
+  if (hasBundleBinding) {
+    validateAuthorityBindingObj(
+      bundle["authority_binding"],
+      "authority_binding",
+      result,
+      null,
+      bundleWorkloadKeys,
+    );
+  }
+  if (hasBundleGates) {
+    validateReviewGatesList(
+      bundle["review_gates"],
+      "review_gates",
+      result,
+      null,
+      bundleWorkloadKeys,
+    );
+  }
+  for (const r of receiptEntries) {
+    const rid = r["receipt_id"] ?? null;
+    const receiptWorkloadKeys = new Set<string>(bundleWorkloadKeys);
+    if (
+      "authority_binding" in r &&
+      r["authority_binding"] !== undefined &&
+      r["authority_binding"] !== null
+    ) {
+      validateAuthorityBindingObj(
+        r["authority_binding"],
+        "authority_binding",
+        result,
+        rid,
+        receiptWorkloadKeys,
+      );
+    }
+    if ("review_gates" in r && r["review_gates"] !== undefined && r["review_gates"] !== null) {
+      validateReviewGatesList(
+        r["review_gates"],
+        "review_gates",
+        result,
+        rid,
+        receiptWorkloadKeys,
       );
     }
   }

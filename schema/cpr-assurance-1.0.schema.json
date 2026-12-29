@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lbailey94/continuity-receipt/schema/cpr-assurance-1.0.schema.json",
+  "title": "CPR-Assurance/1.0 Dual-Actor Attribution and Signature Meaning Profile",
+  "type": "object",
+  "required": [
+    "assurance_profile"
+  ],
+  "properties": {
+    "assurance_profile": {
+      "const": "CPR-Assurance/1.0"
+    },
+    "authority_binding": {
+      "$ref": "#/$defs/authority_binding"
+    },
+    "review_gates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/review_gate"
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "authority_binding"
+      ]
+    },
+    {
+      "required": [
+        "review_gates"
+      ]
+    }
+  ],
+  "additionalProperties": true,
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^(sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128})$"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+    },
+    "signature_meaning": {
+      "type": "string",
+      "enum": [
+        "authored",
+        "reviewed",
+        "approved",
+        "amended",
+        "redacted"
+      ]
+    },
+    "workload_actor": {
+      "type": "object",
+      "required": [
+        "binary_digest"
+      ],
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "binary_digest": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "key_id"
+          ]
+        },
+        {
+          "required": [
+            "public_key"
+          ]
+        }
+      ],
+      "additionalProperties": true
+    },
+    "human_authority": {
+      "type": "object",
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "key_id"
+          ]
+        },
+        {
+          "required": [
+            "public_key"
+          ]
+        }
+      ],
+      "additionalProperties": true
+    },
+    "authority_binding": {
+      "type": "object",
+      "required": [
+        "workload_actor",
+        "human_authority",
+        "signature_meaning"
+      ],
+      "properties": {
+        "workload_actor": {
+          "$ref": "#/$defs/workload_actor"
+        },
+        "human_authority": {
+          "$ref": "#/$defs/human_authority"
+        },
+        "signature_meaning": {
+          "$ref": "#/$defs/signature_meaning"
+        }
+      },
+      "additionalProperties": true
+    },
+    "review_gate": {
+      "type": "object",
+      "required": [
+        "human_authority",
+        "signature_meaning"
+      ],
+      "properties": {
+        "gate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workload_actor": {
+          "$ref": "#/$defs/workload_actor"
+        },
+        "human_authority": {
+          "$ref": "#/$defs/human_authority"
+        },
+        "signature_meaning": {
+          "$ref": "#/$defs/signature_meaning"
+        },
+        "reviewed_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

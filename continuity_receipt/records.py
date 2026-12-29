@@ -17,6 +17,20 @@ SUPPORTED_SPECS = (
     "continuity-receipt/0.6",
 )
 
+ASSURANCE_PROFILE_1_0 = "CPR-Assurance/1.0"
+SIGNATURE_MEANINGS = ("authored", "reviewed", "approved", "amended", "redacted")
+_BINARY_DIGEST_RE = re.compile(
+    r"^(sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128})$"
+)
+
+
+def validate_signature_meaning(value) -> bool:
+    return isinstance(value, str) and value in SIGNATURE_MEANINGS
+
+
+def validate_binary_digest(value) -> bool:
+    return isinstance(value, str) and bool(_BINARY_DIGEST_RE.fullmatch(value))
+
 RECORD_TYPES = (
     "session.pass.created",
     "task.decision",

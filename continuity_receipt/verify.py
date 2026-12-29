@@ -376,6 +376,7 @@ def verify_bundle(
         _check_cross_record(result, well_formed)
         _check_agreements(result, well_formed, digest_cache)
         _check_authority(result, well_formed, digest_cache)
+        _check_assurance_authority_binding(result, bundle, well_formed)
         _check_redactions(result, well_formed, disclosure_map or {})
         _check_attestations(result, well_formed)
         _check_provenance(result, well_formed)
@@ -757,6 +758,205 @@ def _check_authority(
         if digest not in referenced:
             result.provisional_reasons.append(
                 f"authority_unreferenced:{grant.get('receipt_id')}"
+            )
+
+
+def _extract_actor_keys(actor: dict, label: str, result: VerifyResult, rid) -> set[str]:
+    keys_found: set[str] = set()
+    for field in ("key_id", "public_key"):
+        if field in actor and actor[field] is not None:
+            val = actor[field]
+            if not isinstance(val, str) or not val:
+                _fatal(result, "malformed", f"{label}.{field} must be a non-empty string", rid)
+            else:
+                keys_found.add(val)
+    if not keys_found:
+        _fatal(result, "malformed", f"{label} requires key_id or public_key", rid)
+    return keys_found
+
+
+def _validate_workload_actor(actor, label: str, result: VerifyResult, rid) -> set[str]:
+    if not isinstance(actor, dict):
+        _fatal(result, "malformed", f"{label} must be an object", rid)
+        return set()
+    keys_found = _extract_actor_keys(actor, label, result, rid)
+    digest = actor.get("binary_digest")
+    if not records.validate_binary_digest(digest):
+        _fatal(
+            result,
+            "malformed",
+            f"{label}.binary_digest missing or invalid hash digest",
+            rid,
+        )
+    return keys_found
+
+
+def _validate_human_authority(actor, label: str, result: VerifyResult, rid) -> set[str]:
+    if not isinstance(actor, dict):
+        _fatal(result, "malformed", f"{label} must be an object", rid)
+        return set()
+    return _extract_actor_keys(actor, label, result, rid)
+
+
+def _validate_authority_binding_obj(
+    binding, label: str, result: VerifyResult, rid, known_workload_keys: set[str]
+) -> None:
+    if not isinstance(binding, dict):
+        _fatal(result, "malformed", f"{label} must be an object", rid)
+        return
+    if "workload_actor" not in binding:
+        _fatal(result, "malformed", f"{label} missing workload_actor", rid)
+        w_keys: set[str] = set()
+    else:
+        w_keys = _validate_workload_actor(
+            binding["workload_actor"], f"{label}.workload_actor", result, rid
+        )
+        known_workload_keys.update(w_keys)
+    if "human_authority" not in binding:
+        _fatal(result, "malformed", f"{label} missing human_authority", rid)
+        h_keys: set[str] = set()
+    else:
+        h_keys = _validate_human_authority(
+            binding["human_authority"], f"{label}.human_authority", result, rid
+        )
+    meaning = binding.get("signature_meaning")
+    if not records.validate_signature_meaning(meaning):
+        _fatal(
+            result,
+            "malformed",
+            f"{label}.signature_meaning invalid: {meaning!r}",
+            rid,
+        )
+    if w_keys and h_keys and (w_keys & h_keys):
+        _fatal(
+            result,
+            "authority_agent_mismatch",
+            f"{label}.human_authority cannot reuse workload_actor key",
+            rid,
+        )
+
+
+def _validate_review_gates_list(
+    gates, label: str, result: VerifyResult, rid, known_workload_keys: set[str]
+) -> None:
+    if not isinstance(gates, list) or not gates:
+        _fatal(result, "malformed", f"{label} must be a non-empty array", rid)
+        return
+    for idx, gate in enumerate(gates):
+        g_label = f"{label}[{idx}]"
+        if not isinstance(gate, dict):
+            _fatal(result, "malformed", f"{g_label} must be an object", rid)
+            continue
+        if "gate_id" in gate and gate["gate_id"] is not None:
+            if not isinstance(gate["gate_id"], str) or not gate["gate_id"]:
+                _fatal(result, "malformed", f"{g_label}.gate_id must be a non-empty string", rid)
+        if "reviewed_at" in gate and gate["reviewed_at"] is not None:
+            if not records.validate_timestamp(gate["reviewed_at"]):
+                _fatal(
+                    result,
+                    "malformed",
+                    f"{g_label}.reviewed_at not RFC 3339 UTC: {gate['reviewed_at']!r}",
+                    rid,
+                )
+        local_w_keys: set[str] = set()
+        if "workload_actor" in gate and gate["workload_actor"] is not None:
+            local_w_keys = _validate_workload_actor(
+                gate["workload_actor"], f"{g_label}.workload_actor", result, rid
+            )
+            known_workload_keys.update(local_w_keys)
+        if "human_authority" not in gate:
+            _fatal(result, "malformed", f"{g_label} missing human_authority", rid)
+            h_keys: set[str] = set()
+        else:
+            h_keys = _validate_human_authority(
+                gate["human_authority"], f"{g_label}.human_authority", result, rid
+            )
+        meaning = gate.get("signature_meaning")
+        if not records.validate_signature_meaning(meaning):
+            _fatal(
+                result,
+                "malformed",
+                f"{g_label}.signature_meaning invalid: {meaning!r}",
+                rid,
+            )
+        if h_keys and (h_keys & (local_w_keys | known_workload_keys)):
+            _fatal(
+                result,
+                "authority_agent_mismatch",
+                f"{g_label}.human_authority cannot reuse workload_actor key",
+                rid,
+            )
+
+
+def _check_assurance_authority_binding(
+    result: VerifyResult, bundle: dict, receipts: list
+) -> None:
+    """Opt-in CPR-Assurance/1.0 dual-actor attribution & signature_meaning."""
+    profile = bundle.get("assurance_profile")
+    if profile is not None and profile != records.ASSURANCE_PROFILE_1_0:
+        _fatal(
+            result,
+            "version_unsupported",
+            f"assurance_profile={profile!r}",
+            None,
+        )
+
+    has_bundle_binding = "authority_binding" in bundle and bundle["authority_binding"] is not None
+    has_bundle_gates = "review_gates" in bundle and bundle["review_gates"] is not None
+    receipt_entries = [
+        r
+        for r in receipts
+        if ("authority_binding" in r and r["authority_binding"] is not None)
+        or ("review_gates" in r and r["review_gates"] is not None)
+    ]
+
+    if profile is None and not has_bundle_binding and not has_bundle_gates and not receipt_entries:
+        return
+
+    if profile == records.ASSURANCE_PROFILE_1_0 and not has_bundle_binding and not has_bundle_gates and not receipt_entries:
+        _fatal(
+            result,
+            "malformed",
+            "CPR-Assurance/1.0 requires authority_binding or review_gates",
+            None,
+        )
+        return
+
+    bundle_workload_keys: set[str] = set()
+    if has_bundle_binding:
+        _validate_authority_binding_obj(
+            bundle["authority_binding"],
+            "authority_binding",
+            result,
+            None,
+            bundle_workload_keys,
+        )
+    if has_bundle_gates:
+        _validate_review_gates_list(
+            bundle["review_gates"],
+            "review_gates",
+            result,
+            None,
+            bundle_workload_keys,
+        )
+    for r in receipt_entries:
+        rid = r.get("receipt_id")
+        receipt_workload_keys: set[str] = set(bundle_workload_keys)
+        if "authority_binding" in r and r["authority_binding"] is not None:
+            _validate_authority_binding_obj(
+                r["authority_binding"],
+                "authority_binding",
+                result,
+                rid,
+                receipt_workload_keys,
+            )
+        if "review_gates" in r and r["review_gates"] is not None:
+            _validate_review_gates_list(
+                r["review_gates"],
+                "review_gates",
+                result,
+                rid,
+                receipt_workload_keys,
             )
 
 

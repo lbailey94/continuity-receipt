@@ -47,6 +47,10 @@ export {
   unsignedView,
   attestationView,
   receiptDigest,
+  ASSURANCE_PROFILE_1_0,
+  SIGNATURE_MEANINGS,
+  validateBinaryDigest,
+  validateSignatureMeaning,
 } from "./records.js";
 export { termsHash, BOUND_TYPES } from "./agreements.js";
 export {
