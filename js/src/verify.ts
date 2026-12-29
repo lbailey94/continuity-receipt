@@ -16,6 +16,11 @@ import {
   compareCodePoints,
   isPlainObject,
 } from "./canon.js";
+import {
+  isSha256Prefixed,
+  tombstoneLedgerDigest,
+  verifySaltedMerkleProof,
+} from "./disclose.js";
 import { verifyEd25519 } from "./keys.js";
 import {
   attestationView,
@@ -336,7 +341,7 @@ export async function verifyBundle(
   checkCrossRecord(result, wellFormed);
   await checkAgreements(result, wellFormed);
   await checkAuthority(result, wellFormed);
-  await checkRedactions(result, wellFormed, disclosureMap ?? {});
+  await checkRedactions(result, wellFormed, disclosureMap ?? {}, bundle);
   await checkAttestations(result, wellFormed);
   checkProvenance(result, wellFormed);
   await checkRevocations(result, bundle, wellFormed, externalRevocations);
@@ -941,35 +946,308 @@ async function checkAuthority(result: VerifyResult, receipts: Receipt[]): Promis
   }
 }
 
+async function validateNs3sTombstoneObj(
+  result: VerifyResult,
+  obj: Record<string, unknown>,
+  context: string,
+): Promise<{ erasedCommits: Set<string>; erasedPaths: Set<string> }> {
+  const erasedCommits = new Set<string>();
+  const erasedPaths = new Set<string>();
+
+  if ("format" in obj && obj["format"] !== undefined && obj["format"] !== "ns3s/v3") {
+    fatal(result, "malformed", `${context}.format must be 'ns3s/v3'`);
+    return { erasedCommits, erasedPaths };
+  }
+
+  const erasureCount = obj["erasure_count"];
+  if (
+    erasureCount !== undefined &&
+    (typeof erasureCount !== "number" || !Number.isInteger(erasureCount) || erasureCount < 0)
+  ) {
+    fatal(result, "tombstone_mismatch", `${context}.erasure_count must be a non-negative integer`);
+    return { erasedCommits, erasedPaths };
+  }
+
+  const ledgerDigest = obj["ledger_digest"];
+  if (ledgerDigest !== undefined && !isSha256Prefixed(ledgerDigest)) {
+    fatal(result, "tombstone_mismatch", `${context}.ledger_digest must be a sha256 digest`);
+    return { erasedCommits, erasedPaths };
+  }
+
+  const revokedIds = obj["revoked_vault_ids"];
+  if (revokedIds !== undefined) {
+    if (!Array.isArray(revokedIds)) {
+      fatal(result, "tombstone_mismatch", `${context}.revoked_vault_ids must be an array`);
+      return { erasedCommits, erasedPaths };
+    }
+    let computed: string;
+    try {
+      computed = await tombstoneLedgerDigest(revokedIds as number[]);
+    } catch (err) {
+      fatal(
+        result,
+        "tombstone_mismatch",
+        `${context}.revoked_vault_ids invalid: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { erasedCommits, erasedPaths };
+    }
+    if (erasureCount !== undefined && erasureCount !== revokedIds.length) {
+      fatal(
+        result,
+        "tombstone_mismatch",
+        `${context}.erasure_count does not match revoked_vault_ids length`,
+      );
+      return { erasedCommits, erasedPaths };
+    }
+    if (ledgerDigest !== undefined && ledgerDigest !== computed) {
+      fatal(
+        result,
+        "tombstone_mismatch",
+        `${context}.ledger_digest does not match revoked_vault_ids`,
+      );
+      return { erasedCommits, erasedPaths };
+    }
+  }
+
+  if ("erased_commits" in obj && obj["erased_commits"] !== undefined) {
+    const rawCommits = obj["erased_commits"];
+    if (!Array.isArray(rawCommits) || rawCommits.some((c) => !isSha256Prefixed(c))) {
+      fatal(result, "malformed", `${context}.erased_commits must be a list of sha256 digests`);
+      return { erasedCommits, erasedPaths };
+    }
+    for (const c of rawCommits) erasedCommits.add(c as string);
+  }
+
+  if ("erased_paths" in obj && obj["erased_paths"] !== undefined) {
+    const rawPaths = obj["erased_paths"];
+    if (!Array.isArray(rawPaths) || rawPaths.some((p) => typeof p !== "string" || p.length === 0)) {
+      fatal(result, "malformed", `${context}.erased_paths must be a list of non-empty strings`);
+      return { erasedCommits, erasedPaths };
+    }
+    for (const p of rawPaths) erasedPaths.add(p as string);
+  }
+
+  return { erasedCommits, erasedPaths };
+}
+
+function resolveReceiptPath(receipts: Receipt[], path: string): { found: boolean; value: unknown } {
+  const parts = path.split(".");
+  if (parts.length === 0) return { found: false, value: undefined };
+  const first = parts[0] as string;
+  if (!first.startsWith("receipts[") || !first.endsWith("]")) {
+    return { found: false, value: undefined };
+  }
+  const idx = Number.parseInt(first.slice("receipts[".length, -1), 10);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= receipts.length) {
+    return { found: false, value: undefined };
+  }
+  let node: unknown = receipts[idx];
+  for (const token of parts.slice(1)) {
+    const bracket = token.indexOf("[");
+    if (bracket !== -1 && token.endsWith("]")) {
+      const key = token.slice(0, bracket);
+      const arrIdx = Number.parseInt(token.slice(bracket + 1, -1), 10);
+      if (!isPlainObject(node) || !(key in node)) return { found: false, value: undefined };
+      const arr = node[key];
+      if (!Array.isArray(arr) || !Number.isInteger(arrIdx) || arrIdx < 0 || arrIdx >= arr.length) {
+        return { found: false, value: undefined };
+      }
+      node = arr[arrIdx];
+    } else {
+      if (!isPlainObject(node) || !(token in node)) return { found: false, value: undefined };
+      node = node[token];
+    }
+  }
+  return { found: true, value: node };
+}
+
 async function checkRedactions(
   result: VerifyResult,
   receipts: Receipt[],
   disclosureMap: Record<string, unknown>,
+  bundle?: Record<string, unknown>,
 ): Promise<void> {
+  const tombstonedCommits = new Set<string>();
+  const tombstonedPaths = new Set<string>();
+
+  const ns3sTombstones = bundle?.["ns3s_tombstones"];
+  if (ns3sTombstones !== undefined && ns3sTombstones !== null) {
+    if (!isPlainObject(ns3sTombstones)) {
+      fatal(result, "malformed", "ns3s_tombstones is not an object");
+    } else {
+      const { erasedCommits, erasedPaths } = await validateNs3sTombstoneObj(
+        result,
+        ns3sTombstones,
+        "ns3s_tombstones",
+      );
+      for (const c of erasedCommits) tombstonedCommits.add(c);
+      for (const p of erasedPaths) tombstonedPaths.add(p);
+    }
+  }
+
   const redactions: Array<[string, Record<string, unknown>]> = [];
   iterRedactions(receipts, "receipts", redactions);
+
+  const tombstonedSummary: string[] = [];
+  const retainedSummary: string[] = [];
+
   for (const [path, field] of redactions) {
     if (requiredFieldForPath(path, receipts) !== null) {
       fatal(result, "redacted_required", `required field redacted at ${path}`);
       continue;
     }
+
+    const disposition = field["erasure_disposition"];
+    if (
+      disposition !== undefined &&
+      disposition !== "erased" &&
+      disposition !== "retained_under_obligation"
+    ) {
+      fatal(result, "malformed", `invalid erasure_disposition at ${path}`);
+      continue;
+    }
+    if (disposition === "retained_under_obligation" && field["erased"]) {
+      fatal(
+        result,
+        "claim_contradiction",
+        `erased field cannot be retained_under_obligation at ${path}`,
+      );
+      continue;
+    }
+
+    if ("tombstone" in field && field["tombstone"] !== undefined) {
+      const tObj = field["tombstone"];
+      if (!isPlainObject(tObj)) {
+        fatal(result, "malformed", `tombstone at ${path} is not an object`);
+        continue;
+      }
+      const { erasedCommits, erasedPaths } = await validateNs3sTombstoneObj(
+        result,
+        tObj,
+        `${path}.tombstone`,
+      );
+      for (const c of erasedCommits) tombstonedCommits.add(c);
+      for (const p of erasedPaths) tombstonedPaths.add(p);
+    }
+
+    if (
+      "merkle_root" in field ||
+      "merkle_path" in field ||
+      "leaf_index" in field ||
+      "tree_size" in field
+    ) {
+      const proofOk = await verifySaltedMerkleProof(
+        path,
+        field["commit"],
+        field["merkle_root"],
+        field["leaf_index"],
+        field["tree_size"],
+        field["merkle_path"],
+      );
+      if (!proofOk) {
+        fatal(result, "merkle_commit_mismatch", `salted merkle proof failed at ${path}`);
+        continue;
+      }
+    }
+
+    const isErased =
+      Boolean(field["erased"]) ||
+      disposition === "erased" ||
+      "tombstone" in field ||
+      tombstonedPaths.has(path);
+    if (isErased && typeof field["commit"] === "string") {
+      tombstonedCommits.add(field["commit"]);
+      tombstonedPaths.add(path);
+    }
+
     const entry = disclosureMap[path];
+    if (isErased) {
+      if (entry !== undefined) {
+        fatal(result, "erasure_resurrection", `erased payload re-presented at ${path}`);
+        continue;
+      }
+      result.insufficient_reasons.push(`erased_content:${path}`);
+      if (!tombstonedSummary.includes(path)) tombstonedSummary.push(path);
+      continue;
+    }
+
     if (isPlainObject(entry) && "salt" in entry && "value" in entry) {
+      let commit: string;
       try {
-        const commit = await commitField(entry["salt"] as string, entry["value"]);
-        if (commit !== (field["commit"] ?? null)) {
-          fatal(result, "commit_mismatch", `commit mismatch at ${path}`);
-        }
+        commit = await commitField(entry["salt"] as string, entry["value"]);
       } catch {
         fatal(result, "commit_mismatch", `disclosure entry malformed at ${path}`);
+        continue;
+      }
+      if (commit !== (field["commit"] ?? null)) {
+        fatal(result, "commit_mismatch", `commit mismatch at ${path}`);
+        continue;
+      }
+      if (tombstonedCommits.has(commit)) {
+        fatal(result, "erasure_resurrection", `tombstoned commit replayed at ${path}`);
+        continue;
+      }
+      if (disposition === "retained_under_obligation" && !retainedSummary.includes(path)) {
+        retainedSummary.push(path);
       }
       continue;
     }
-    if (field["erased"]) {
-      result.insufficient_reasons.push(`erased_content:${path}`);
+
+    if (typeof field["commit"] === "string" && tombstonedCommits.has(field["commit"])) {
+      fatal(
+        result,
+        "erasure_resurrection",
+        `tombstoned commit replayed without erasure at ${path}`,
+      );
+      continue;
+    }
+
+    if (disposition === "retained_under_obligation") {
+      result.provisional_reasons.push(`retained_under_obligation:${path}`);
+      if (!retainedSummary.includes(path)) retainedSummary.push(path);
     } else {
       result.provisional_reasons.push(`redacted_without_disclosure:${path}`);
     }
+  }
+
+  for (const [dPath, entry] of Object.entries(disclosureMap)) {
+    if (isPlainObject(entry) && "salt" in entry && "value" in entry) {
+      try {
+        const commit = await commitField(entry["salt"] as string, entry["value"]);
+        if (tombstonedCommits.has(commit)) {
+          fatal(
+            result,
+            "erasure_resurrection",
+            `tombstoned commit replayed in disclosure_map at ${dPath}`,
+          );
+        }
+      } catch {
+        // malformed entry handled per-path above if redacted
+      }
+    }
+  }
+
+  for (const tPath of tombstonedPaths) {
+    const resolved = resolveReceiptPath(receipts, tPath);
+    if (resolved.found) {
+      const isRedactedNode =
+        isPlainObject(resolved.value) && resolved.value["redacted"] === true;
+      if (!isRedactedNode) {
+        fatal(
+          result,
+          "erasure_resurrection",
+          `erased path re-presented in plaintext at ${tPath}`,
+        );
+      }
+    }
+  }
+
+  if (tombstonedSummary.length > 0) {
+    result.summary["erasure_status"] = "TOMBSTONED";
+    result.summary["tombstoned_paths"] = tombstonedSummary;
+  }
+  if (retainedSummary.length > 0) {
+    result.summary["retained_under_obligation"] = retainedSummary;
   }
 }
 

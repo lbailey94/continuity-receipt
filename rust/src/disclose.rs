@@ -8,6 +8,7 @@
 //! Redaction is an issuance-time act: the modified receipts (and everything
 //! after them) are re-signed, so `redact` requires the issuer's signing key.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,6 +18,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::canon::{canonical_bytes, commit_field, CanonError};
+use crate::scitt::{compute_merkle_root_from_proof, merkle_leaf_hash, merkle_node_hash};
+use crate::stiefel_ns3s::tombstone_ledger_digest_for_ids;
 use crate::verify::{receipt_digest, required_field_for_path, unsigned_view};
 
 /// Disclosure tooling failure (malformed path, required field, missing signer).
@@ -319,6 +322,286 @@ pub fn reveal(
         }
     }
     attach(redacted, &Value::Object(subset))
+}
+
+fn is_sha256_prefixed(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decode_sha256_prefixed(s: &str) -> Result<[u8; 32], DiscloseError> {
+    if !is_sha256_prefixed(s) {
+        return Err(DiscloseError(format!("malformed sha256 digest: {s}")));
+    }
+    let hex = &s["sha256:".len()..];
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| DiscloseError("invalid hex in sha256 digest".to_string()))?;
+    }
+    Ok(out)
+}
+
+fn hex_lower_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// RFC 6962 salted per-field Merkle leaf hash binding `path` and its salted `commit`.
+pub fn salted_merkle_leaf_hash(path: &str, commit: &str) -> Result<[u8; 32], DiscloseError> {
+    if path.is_empty() || !is_sha256_prefixed(commit) {
+        return Err(DiscloseError(
+            "invalid path or commit for salted merkle leaf".to_string(),
+        ));
+    }
+    let payload = canonical_bytes(&serde_json::json!({"commit": commit, "path": path}))?;
+    Ok(merkle_leaf_hash(&payload))
+}
+
+fn build_merkle_proof_for_index(
+    leaf_hashes: &[[u8; 32]],
+    start: usize,
+    end: usize,
+    target: usize,
+) -> ([u8; 32], Vec<String>) {
+    let size = end - start;
+    if size == 1 {
+        return (leaf_hashes[start], Vec::new());
+    }
+    let mut k = 1usize;
+    while k * 2 < size {
+        k *= 2;
+    }
+    let mid = start + k;
+    if target < mid {
+        let (left_hash, mut path) = build_merkle_proof_for_index(leaf_hashes, start, mid, target);
+        let (right_hash, _) = build_merkle_proof_for_index(leaf_hashes, mid, end, mid);
+        path.push(format!("sha256:{}", hex_lower_32(&right_hash)));
+        (merkle_node_hash(&left_hash, &right_hash), path)
+    } else {
+        let (left_hash, _) = build_merkle_proof_for_index(leaf_hashes, start, mid, start);
+        let (right_hash, mut path) = build_merkle_proof_for_index(leaf_hashes, mid, end, target);
+        path.push(format!("sha256:{}", hex_lower_32(&left_hash)));
+        (merkle_node_hash(&left_hash, &right_hash), path)
+    }
+}
+
+/// Build a salted per-field Merkle tree over `(path, commit)` pairs sorted by `path`.
+pub fn build_salted_merkle_tree(
+    leaves: &[(String, String)],
+) -> Result<(String, BTreeMap<String, Value>), DiscloseError> {
+    if leaves.is_empty() {
+        return Err(DiscloseError(
+            "cannot build salted merkle tree from empty leaves".to_string(),
+        ));
+    }
+    let mut ordered = leaves.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen = BTreeSet::new();
+    let mut leaf_hashes = Vec::with_capacity(ordered.len());
+    for (path, commit) in &ordered {
+        if !seen.insert(path.clone()) {
+            return Err(DiscloseError(format!(
+                "duplicate path in merkle tree: {path}"
+            )));
+        }
+        leaf_hashes.push(salted_merkle_leaf_hash(path, commit)?);
+    }
+
+    let tree_size = ordered.len();
+    let (root_bytes, _) = build_merkle_proof_for_index(&leaf_hashes, 0, tree_size, 0);
+    let root_str = format!("sha256:{}", hex_lower_32(&root_bytes));
+    let mut proofs = BTreeMap::new();
+    for (idx, (path, _)) in ordered.iter().enumerate() {
+        let (r, path_hashes) = build_merkle_proof_for_index(&leaf_hashes, 0, tree_size, idx);
+        if r != root_bytes {
+            return Err(DiscloseError(
+                "merkle root mismatch during construction".to_string(),
+            ));
+        }
+        proofs.insert(
+            path.clone(),
+            serde_json::json!({
+                "merkle_root": root_str,
+                "leaf_index": idx,
+                "tree_size": tree_size,
+                "merkle_path": path_hashes,
+            }),
+        );
+    }
+    Ok((root_str, proofs))
+}
+
+/// Verify a salted per-field Merkle inclusion proof.
+#[must_use]
+pub fn verify_salted_merkle_proof(
+    path: &str,
+    commit: &str,
+    merkle_root: &str,
+    leaf_index: u64,
+    tree_size: u64,
+    merkle_path: &[Value],
+) -> bool {
+    if !is_sha256_prefixed(merkle_root) {
+        return false;
+    }
+    let Ok(leaf_hash) = salted_merkle_leaf_hash(path, commit) else {
+        return false;
+    };
+    let mut path_hashes = Vec::with_capacity(merkle_path.len());
+    for entry in merkle_path {
+        let Some(s) = entry.as_str() else {
+            return false;
+        };
+        let Ok(h) = decode_sha256_prefixed(s) else {
+            return false;
+        };
+        path_hashes.push(h);
+    }
+    let Ok(computed) = compute_merkle_root_from_proof(&leaf_hash, leaf_index, tree_size, &path_hashes) else {
+        return false;
+    };
+    format!("sha256:{}", hex_lower_32(&computed)) == merkle_root
+}
+
+/// Compute Law 7 NS3S v3 tombstone ledger digest over strictly sorted unique IDs.
+pub fn tombstone_ledger_digest(revoked_vault_ids: &[u64]) -> Result<String, DiscloseError> {
+    tombstone_ledger_digest_for_ids(revoked_vault_ids).map_err(|e| DiscloseError(e.to_string()))
+}
+
+/// Redact optional fields with salted per-field Merkle commitments and optional NS3S v3 tombstones.
+pub fn merkle_redact(
+    bundle: &Value,
+    paths: &[String],
+    salts: Option<&Map<String, Value>>,
+    signer: Option<&SigningKey>,
+    erased_paths: &[String],
+    retained_paths: &[String],
+    tombstone_vault_ids: Option<&[u64]>,
+) -> Result<(Value, Value), DiscloseError> {
+    let erased_set: BTreeSet<&str> = erased_paths.iter().map(String::as_str).collect();
+    let retained_set: BTreeSet<&str> = retained_paths.iter().map(String::as_str).collect();
+    if erased_set.intersection(&retained_set).next().is_some() {
+        return Err(DiscloseError(
+            "paths cannot be both erased and retained_under_obligation".to_string(),
+        ));
+    }
+
+    let mut redacted = bundle.clone();
+    let receipts_snapshot: Vec<Value> = redacted
+        .get("receipts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| DiscloseError("bundle has no receipts list".to_string()))?
+        .clone();
+    let mut disclosure = Map::new();
+    let mut leaves: Vec<(String, String)> = Vec::new();
+    let mut modified: Vec<usize> = Vec::new();
+
+    for path in paths {
+        if required_field_for_path(path, &receipts_snapshot).is_some() {
+            return Err(DiscloseError(format!(
+                "required field cannot be redacted: {path}"
+            )));
+        }
+        let value = walk(&redacted, path)?.clone();
+        let salt = match salts
+            .and_then(|map| map.get(path))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => s.to_string(),
+            None => random_salt_hex()?,
+        };
+        let commit = commit_field(&salt, &value)?;
+        leaves.push((path.clone(), commit));
+        if !erased_set.contains(path.as_str()) {
+            disclosure.insert(path.clone(), serde_json::json!({"salt": salt, "value": value}));
+        }
+        modified.push(receipt_index(path)?);
+    }
+
+    if !leaves.is_empty() {
+        let (_, proofs) = build_salted_merkle_tree(&leaves)?;
+        let tombstone_obj = if let Some(ids) = tombstone_vault_ids {
+            let digest = tombstone_ledger_digest(ids)?;
+            Some(serde_json::json!({
+                "format": "ns3s/v3",
+                "erasure_count": ids.len(),
+                "revoked_vault_ids": ids,
+                "ledger_digest": digest,
+            }))
+        } else {
+            None
+        };
+        let mut erased_commits = Vec::new();
+        for (path, commit) in &leaves {
+            let mut node = proofs[path]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            node.insert("redacted".to_string(), Value::Bool(true));
+            node.insert("commit".to_string(), Value::String(commit.clone()));
+            if erased_set.contains(path.as_str()) {
+                node.insert("erased".to_string(), Value::Bool(true));
+                node.insert(
+                    "erasure_disposition".to_string(),
+                    Value::String("erased".to_string()),
+                );
+                erased_commits.push(Value::String(commit.clone()));
+                if let Some(ref tobj) = tombstone_obj {
+                    node.insert("tombstone".to_string(), tobj.clone());
+                }
+            } else if retained_set.contains(path.as_str()) {
+                node.insert(
+                    "erasure_disposition".to_string(),
+                    Value::String("retained_under_obligation".to_string()),
+                );
+            }
+            set_value(&mut redacted, path, Value::Object(node))?;
+        }
+        if !erased_set.is_empty() || tombstone_obj.is_some() {
+            let mut sorted_erased: Vec<Value> = erased_set
+                .iter()
+                .map(|p| Value::String((*p).to_string()))
+                .collect();
+            sorted_erased.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            let mut ns3s_block = Map::new();
+            ns3s_block.insert("format".to_string(), Value::String("ns3s/v3".to_string()));
+            ns3s_block.insert("erased_commits".to_string(), Value::Array(erased_commits));
+            ns3s_block.insert("erased_paths".to_string(), Value::Array(sorted_erased));
+            if let Some(tobj) = tombstone_obj {
+                if let Some(map) = tobj.as_object() {
+                    for k in ["erasure_count", "revoked_vault_ids", "ledger_digest"] {
+                        if let Some(v) = map.get(k) {
+                            ns3s_block.insert(k.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(root) = redacted.as_object_mut() {
+                root.insert("ns3s_tombstones".to_string(), Value::Object(ns3s_block));
+            }
+        }
+    }
+
+    if !modified.is_empty() {
+        let key = signer.ok_or_else(|| {
+            DiscloseError(
+                "redaction rewrites signed receipts; pass signer=(private_key, did)".to_string(),
+            )
+        })?;
+        let start = *modified.iter().min().expect("modified is non-empty");
+        resign_tail(&mut redacted, start, key)?;
+    }
+    Ok((redacted, Value::Object(disclosure)))
 }
 
 /// Deterministic 32-byte seed used by tests and vectors (never for production).

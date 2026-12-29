@@ -113,6 +113,14 @@ export {
 } from "./scitt.js";
 export type { CoseVerifyResult, ScittVerifyOptions } from "./scitt.js";
 export {
+  ERASURE_DISPOSITIONS,
+  saltedMerkleLeafHash,
+  buildSaltedMerkleTree,
+  verifySaltedMerkleProof,
+  tombstoneLedgerDigest,
+} from "./disclose.js";
+export type { ErasureDisposition, SaltedMerkleProof } from "./disclose.js";
+export {
   ML_DSA_87_ALG_NAME,
   ML_DSA_87_COSE_ALG,
   ML_DSA_87_PUBLIC_KEY_LEN,

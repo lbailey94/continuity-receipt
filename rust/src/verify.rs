@@ -958,6 +958,7 @@ pub fn verify_bundle_with_options(bundle: &Value, options: &VerifyOptions<'_>) -
         bundle_object
             .get("disclosure_map")
             .and_then(Value::as_object),
+        bundle_object.get("ns3s_tombstones"),
         fail_fast,
     );
     if stopped(&result, fail_fast) {
@@ -1657,15 +1658,224 @@ fn check_agreement_completeness(
     }
 }
 
+fn is_sha256_digest(s: &str) -> bool {
+    s.strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn validate_ns3s_tombstone_obj(
+    result: &mut VerifyResult,
+    obj: &Map<String, Value>,
+    context: &str,
+    fail_fast: bool,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut erased_commits = BTreeSet::new();
+    let mut erased_paths = BTreeSet::new();
+
+    if let Some(fmt) = obj.get("format") {
+        if fmt.as_str() != Some("ns3s/v3") {
+            fatal(
+                result,
+                "malformed",
+                format!("{context}.format must be 'ns3s/v3'"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        }
+    }
+
+    let erasure_count = obj.get("erasure_count");
+    if let Some(count_val) = erasure_count {
+        if count_val.as_u64().is_none() {
+            fatal(
+                result,
+                "tombstone_mismatch",
+                format!("{context}.erasure_count must be a non-negative integer"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        }
+    }
+
+    let ledger_digest = obj.get("ledger_digest");
+    if let Some(digest_val) = ledger_digest {
+        let valid = digest_val.as_str().is_some_and(is_sha256_digest);
+        if !valid {
+            fatal(
+                result,
+                "tombstone_mismatch",
+                format!("{context}.ledger_digest must be a sha256 digest"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        }
+    }
+
+    if let Some(revoked_val) = obj.get("revoked_vault_ids") {
+        let Some(arr) = revoked_val.as_array() else {
+            fatal(
+                result,
+                "tombstone_mismatch",
+                format!("{context}.revoked_vault_ids must be an array"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        };
+        let mut ids = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(id) = item.as_u64() else {
+                fatal(
+                    result,
+                    "tombstone_mismatch",
+                    format!("{context}.revoked_vault_ids must contain non-negative integers"),
+                    None,
+                );
+                return (erased_commits, erased_paths);
+            };
+            ids.push(id);
+        }
+        let Ok(computed) = crate::stiefel_ns3s::tombstone_ledger_digest_for_ids(&ids) else {
+            fatal(
+                result,
+                "tombstone_mismatch",
+                format!("{context}.revoked_vault_ids must be strictly sorted and unique"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        };
+        if let Some(count) = erasure_count.and_then(Value::as_u64) {
+            if count != ids.len() as u64 {
+                fatal(
+                    result,
+                    "tombstone_mismatch",
+                    format!("{context}.erasure_count does not match revoked_vault_ids length"),
+                    None,
+                );
+                return (erased_commits, erased_paths);
+            }
+        }
+        if let Some(digest) = ledger_digest.and_then(Value::as_str) {
+            if digest != computed {
+                fatal(
+                    result,
+                    "tombstone_mismatch",
+                    format!("{context}.ledger_digest does not match revoked_vault_ids"),
+                    None,
+                );
+                return (erased_commits, erased_paths);
+            }
+        }
+    }
+
+    if let Some(raw_commits) = obj.get("erased_commits") {
+        let Some(arr) = raw_commits.as_array() else {
+            fatal(
+                result,
+                "malformed",
+                format!("{context}.erased_commits must be a list of sha256 digests"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        };
+        for item in arr {
+            let Some(c) = item.as_str().filter(|s| is_sha256_digest(s)) else {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("{context}.erased_commits must be a list of sha256 digests"),
+                    None,
+                );
+                return (erased_commits, erased_paths);
+            };
+            erased_commits.insert(c.to_string());
+        }
+    }
+
+    if let Some(raw_paths) = obj.get("erased_paths") {
+        let Some(arr) = raw_paths.as_array() else {
+            fatal(
+                result,
+                "malformed",
+                format!("{context}.erased_paths must be a list of non-empty strings"),
+                None,
+            );
+            return (erased_commits, erased_paths);
+        };
+        for item in arr {
+            let Some(p) = item.as_str().filter(|s| !s.is_empty()) else {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("{context}.erased_paths must be a list of non-empty strings"),
+                    None,
+                );
+                return (erased_commits, erased_paths);
+            };
+            erased_paths.insert(p.to_string());
+        }
+    }
+
+    let _ = fail_fast;
+    (erased_commits, erased_paths)
+}
+
+fn resolve_receipt_path<'a>(receipts: &'a [Value], path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let idx_str = first.strip_prefix("receipts[")?.strip_suffix(']')?;
+    let idx: usize = idx_str.parse().ok()?;
+    let mut node = receipts.get(idx)?;
+    for token in parts {
+        if let Some(rest_stripped) = token.strip_suffix(']') {
+            if let Some((key, arr_idx_str)) = rest_stripped.split_once('[') {
+                let arr_idx: usize = arr_idx_str.parse().ok()?;
+                node = node.as_object()?.get(key)?.as_array()?.get(arr_idx)?;
+                continue;
+            }
+        }
+        node = node.as_object()?.get(token)?;
+    }
+    Some(node)
+}
+
 fn check_redactions(
     result: &mut VerifyResult,
     receipts: &[Value],
     disclosure_map: Option<&Map<String, Value>>,
+    ns3s_tombstones: Option<&Value>,
     fail_fast: bool,
 ) {
+    let mut tombstoned_commits: BTreeSet<String> = BTreeSet::new();
+    let mut tombstoned_paths: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(ns3s_val) = ns3s_tombstones {
+        if let Some(ns3s_obj) = ns3s_val.as_object() {
+            let (c_set, p_set) =
+                validate_ns3s_tombstone_obj(result, ns3s_obj, "ns3s_tombstones", fail_fast);
+            if stopped(result, fail_fast) {
+                return;
+            }
+            tombstoned_commits.extend(c_set);
+            tombstoned_paths.extend(p_set);
+        } else {
+            fatal(
+                result,
+                "malformed",
+                "ns3s_tombstones is not an object",
+                None,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+        }
+    }
+
     let root = Value::Array(receipts.to_vec());
     let mut redactions: Vec<(String, &Map<String, Value>)> = Vec::new();
     iter_redactions(&root, "receipts", &mut redactions);
+
+    let mut tombstoned_summary: Vec<String> = Vec::new();
+    let mut retained_summary: Vec<String> = Vec::new();
 
     for (path, field) in redactions {
         if required_field_for_path(&path, receipts).is_some() {
@@ -1680,14 +1890,137 @@ fn check_redactions(
             }
             continue;
         }
-        if let Some(entry) = disclosure_map
-            .and_then(|map| map.get(path.as_str()))
-            .and_then(Value::as_object)
+
+        let disposition = field.get("erasure_disposition").and_then(Value::as_str);
+        if field.contains_key("erasure_disposition")
+            && !matches!(
+                disposition,
+                Some("erased") | Some("retained_under_obligation")
+            )
         {
-            if !entry.is_empty() && entry.contains_key("salt") && entry.contains_key("value") {
+            fatal(
+                result,
+                "malformed",
+                format!("invalid erasure_disposition at {path}"),
+                None,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+            continue;
+        }
+        if disposition == Some("retained_under_obligation") && py_truthy(field.get("erased")) {
+            fatal(
+                result,
+                "claim_contradiction",
+                format!("erased field cannot be retained_under_obligation at {path}"),
+                None,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+            continue;
+        }
+
+        if let Some(t_val) = field.get("tombstone") {
+            let Some(t_obj) = t_val.as_object() else {
+                fatal(
+                    result,
+                    "malformed",
+                    format!("tombstone at {path} is not an object"),
+                    None,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            };
+            let (c_set, p_set) = validate_ns3s_tombstone_obj(
+                result,
+                t_obj,
+                &format!("{path}.tombstone"),
+                fail_fast,
+            );
+            if stopped(result, fail_fast) {
+                return;
+            }
+            tombstoned_commits.extend(c_set);
+            tombstoned_paths.extend(p_set);
+        }
+
+        if field.contains_key("merkle_root")
+            || field.contains_key("merkle_path")
+            || field.contains_key("leaf_index")
+            || field.contains_key("tree_size")
+        {
+            let proof_ok = match (
+                field.get("commit").and_then(Value::as_str),
+                field.get("merkle_root").and_then(Value::as_str),
+                field.get("leaf_index").and_then(Value::as_u64),
+                field.get("tree_size").and_then(Value::as_u64),
+                field.get("merkle_path").and_then(Value::as_array),
+            ) {
+                (Some(c), Some(r), Some(li), Some(ts), Some(mp)) => {
+                    crate::disclose::verify_salted_merkle_proof(&path, c, r, li, ts, mp)
+                }
+                _ => false,
+            };
+            if !proof_ok {
+                fatal(
+                    result,
+                    "merkle_commit_mismatch",
+                    format!("salted merkle proof failed at {path}"),
+                    None,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        let is_erased = py_truthy(field.get("erased"))
+            || disposition == Some("erased")
+            || field.contains_key("tombstone")
+            || tombstoned_paths.contains(&path);
+        if is_erased {
+            if let Some(c) = field.get("commit").and_then(Value::as_str) {
+                tombstoned_commits.insert(c.to_string());
+            }
+            tombstoned_paths.insert(path.clone());
+        }
+
+        let entry = disclosure_map.and_then(|map| map.get(path.as_str()));
+        if is_erased {
+            if entry.is_some() {
+                fatal(
+                    result,
+                    "erasure_resurrection",
+                    format!("erased payload re-presented at {path}"),
+                    None,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            }
+            result
+                .insufficient_reasons
+                .push(format!("erased_content:{path}"));
+            if !tombstoned_summary.contains(&path) {
+                tombstoned_summary.push(path);
+            }
+            continue;
+        }
+
+        if let Some(entry_obj) = entry.and_then(Value::as_object) {
+            if !entry_obj.is_empty()
+                && entry_obj.contains_key("salt")
+                && entry_obj.contains_key("value")
+            {
                 let computed = match (
-                    entry.get("salt").and_then(Value::as_str),
-                    entry.get("value"),
+                    entry_obj.get("salt").and_then(Value::as_str),
+                    entry_obj.get("value"),
                 ) {
                     (Some(salt), Some(value)) => commit_field(salt, value).ok(),
                     _ => None,
@@ -1702,19 +2035,121 @@ fn check_redactions(
                     if stopped(result, fail_fast) {
                         return;
                     }
+                    continue;
+                }
+                if let Some(ref c) = computed {
+                    if tombstoned_commits.contains(c) {
+                        fatal(
+                            result,
+                            "erasure_resurrection",
+                            format!("tombstoned commit replayed at {path}"),
+                            None,
+                        );
+                        if stopped(result, fail_fast) {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if disposition == Some("retained_under_obligation")
+                    && !retained_summary.contains(&path)
+                {
+                    retained_summary.push(path);
                 }
                 continue;
             }
         }
-        if py_truthy(field.get("erased")) {
+
+        if let Some(c) = field.get("commit").and_then(Value::as_str) {
+            if tombstoned_commits.contains(c) {
+                fatal(
+                    result,
+                    "erasure_resurrection",
+                    format!("tombstoned commit replayed without erasure at {path}"),
+                    None,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        if disposition == Some("retained_under_obligation") {
             result
-                .insufficient_reasons
-                .push(format!("erased_content:{path}"));
+                .provisional_reasons
+                .push(format!("retained_under_obligation:{path}"));
+            if !retained_summary.contains(&path) {
+                retained_summary.push(path);
+            }
         } else {
             result
                 .provisional_reasons
                 .push(format!("redacted_without_disclosure:{path}"));
         }
+    }
+
+    if let Some(d_map) = disclosure_map {
+        for (d_path, entry_val) in d_map {
+            if let Some(entry_obj) = entry_val.as_object() {
+                if let (Some(salt), Some(value)) = (
+                    entry_obj.get("salt").and_then(Value::as_str),
+                    entry_obj.get("value"),
+                ) {
+                    if let Ok(commit) = commit_field(salt, value) {
+                        if tombstoned_commits.contains(&commit) {
+                            fatal(
+                                result,
+                                "erasure_resurrection",
+                                format!("tombstoned commit replayed in disclosure_map at {d_path}"),
+                                None,
+                            );
+                            if stopped(result, fail_fast) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for t_path in &tombstoned_paths {
+        if let Some(val) = resolve_receipt_path(receipts, t_path) {
+            let is_redacted_node = val
+                .as_object()
+                .and_then(|m| m.get("redacted"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !is_redacted_node {
+                fatal(
+                    result,
+                    "erasure_resurrection",
+                    format!("erased path re-presented in plaintext at {t_path}"),
+                    None,
+                );
+                if stopped(result, fail_fast) {
+                    return;
+                }
+            }
+        }
+    }
+
+    if !tombstoned_summary.is_empty() {
+        result.summary.insert(
+            "erasure_status".to_string(),
+            Value::String("TOMBSTONED".to_string()),
+        );
+        result.summary.insert(
+            "tombstoned_paths".to_string(),
+            Value::Array(tombstoned_summary.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !retained_summary.is_empty() {
+        result.summary.insert(
+            "retained_under_obligation".to_string(),
+            Value::Array(retained_summary.into_iter().map(Value::String).collect()),
+        );
     }
 }
 
