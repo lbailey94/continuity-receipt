@@ -19,15 +19,17 @@ are fully supported. Open development items are listed in [`SPEC.md`](SPEC.md) �
 
 **Version matrix** — the spec and reference implementations version independently:
 
-| Artifact | Published observed version | Published install |
+| Artifact | Published version | Published install |
 |---|---|---|
 | Spec / wire format | `continuity-receipt/0.5` (published 2026-09-30) | — |
-| Python reference + CLIs | **0.5.5** | `pip install continuity-receipt==0.5.5` |
-| Rust verifier + CLIs | **0.5.3** | `cargo install continuity-receipt --version 0.5.3` |
-| JavaScript / TypeScript verifier | **0.1.2** | `npm install continuity-receipt@0.1.2` |
+| Python reference + CLIs | **0.5.6** | `pip install continuity-receipt==0.5.6` |
+| Rust verifier + CLIs | **0.5.4** | `cargo install continuity-receipt --version 0.5.4` |
+| JavaScript / TypeScript verifier | **0.1.2** *(source `0.1.3` on `main`)* | `npm install continuity-receipt@0.1.2` |
 
-These package versions were published and their registry digests checked on
-2026-11-04 after the artifact qualification in [PR #21](https://github.com/lbailey94/continuity-receipt/pull/21).
+Python `0.5.6` and Rust `0.5.4` are published on PyPI and crates.io from
+`9ca0302`; npm `0.1.3` is staged on `main` pending OIDC Trusted Publisher
+binding (`0.1.2` remains latest on npm). Previous package digests were
+checked on 2026-11-04 after [PR #21](https://github.com/lbailey94/continuity-receipt/pull/21).
 The language packages version independently; a source tag is not a registry
 publication. See [artifact qualification](RELEASE_CANDIDATE.md) for exact hashes
 and the limits of the installed receiver/witness exercise.
@@ -74,9 +76,9 @@ CONTRIBUTING.md            DCO, test rules, scope
 action.yml                 composite GitHub Action for CI bundle verification (offline or hosted)
 schema/                    JSON Schema (2020-12): bundles + verification receipts
 continuity_receipt/        reference implementation (Python, cryptography>=42, trace_shrink, pacmi)
-rust/                      second implementation (verifier crate 0.5.3; cargo test)
-js/                        third implementation (JavaScript / TypeScript verifier 0.1.2)
-vectors/                   80 bundle vectors (0.1-0.6) + 21 verification-receipt vectors
+rust/                      second implementation (verifier crate 0.5.4; cargo test)
+js/                        third implementation (JavaScript / TypeScript verifier 0.1.3 src; 0.1.2 npm)
+vectors/                   84 bundle vectors (0.1-0.6) + 21 verification-receipt vectors
 examples/                  worked examples (WM session, gate-lite, claim review, AIC rollback)
 tests/                     conformance, differential, and receiver acceptance test suite
 ```
@@ -130,10 +132,10 @@ curl -s -X POST https://api.whitemagic.dev/erc8004/validate \
 
 ## Test vectors & worked examples
 
-- **80 bundle vectors across three manifests:**
+- **84 bundle vectors across three manifests:**
   - `vectors/manifest.json` (**40 vectors**, human index: [`vectors/INDEX.md`](vectors/INDEX.md)): 0.1 conformance (`01`–`10c`), 0.2 additions (succession records, millisecond timestamps, counterparty attestations, revocation semantics, Merkle provenance, anchor typing), 0.3 additions (offer → accept binding `16`–`16d`, selective disclosure `16e`/`16f`), and 0.4 additions (bound stages `17`–`17j`, mixed-version `18`, negative controls `19`–`21`).
   - `vectors/manifest-0.5.json` (**21 vectors**, human index: [`vectors/INDEX_0.5.md`](vectors/INDEX_0.5.md)): 0.5 local authority, `bwrap`/`landlock` sandbox vocabulary, signed `runner_profile` digests, `state.commitment` integer bounds, and carried agreement bindings (`22`–`23b`).
-  - `vectors/manifest-0.6.json` (**19 vectors**, human index: [`vectors/INDEX_0.6.md`](vectors/INDEX_0.6.md)): 0.6 candidate `authority.grant` rules (`24`–`24j`), `chain_head` sequence/digest/anchor freshness checks (`25a`–`25f`), and W3C AI Agent Memory Interoperability (UC-9 / PACMI) erasure-resurrection and counterfactual vectors (`26_pacmi_erasure_resurrection.json`, `26b`, `26c`).
+  - `vectors/manifest-0.6.json` (**23 vectors**, human index: [`vectors/INDEX_0.6.md`](vectors/INDEX_0.6.md)): 0.6 candidate `authority.grant` rules (`24`–`24j`), `chain_head` sequence/digest/anchor freshness checks (`25a`–`25f`), W3C AI Agent Memory Interoperability (UC-9 / PACMI) vectors (`26`–`26c`), and claim/erasure vectors (`27a`–`27d`).
 - **21 verification-receipt vectors** in `vectors/verification/` (manifest + `INDEX.md`): valid `TRUSTED`/`PROVISIONAL`/`INSUFFICIENT_EVIDENCE` records (errors, reasons, summary), signature/verdict tampering, wrong bundle, bad kind/version/verdict/timestamp/digest/error-codes, consistency violations, and issuer revocation controls.
 - **Worked examples (`examples/`):**
   - [`examples/01_wm_governed_session/`](examples/01_wm_governed_session/) — governed session intake and selective redaction bundles.
@@ -147,13 +149,13 @@ Every schema-valid vector is verified against the schema for its spec version in
 ## Status and provenance
 
 - **Origin:** Developed in the MandalaOS gate-lite work, where it passed acceptance G1–G8 and the wider project suite. This repository is the format's public home; it versions independently of any product release train.
-- **Releases:** `0.1` (spec, reference verifier, 11 vectors) → `0.2` (succession, revocation, Merkle provenance, anchor typing, schema) → `0.3` (agreements, digest binding, verification receipts v1) → `0.4` (bound chains, hostile-input hardening, conformance table) → `0.5` (local authority, sandbox profiles, state commitments, duplicate-member rejection) → `0.5.4` (strict RFC 3339 calendar bounds and wire spelling) → `0.5.5` (verifier performance optimization pass, Rust `0.5.3`).
+- **Releases:** `0.1` (spec, reference verifier, 11 vectors) → `0.2` (succession, revocation, Merkle provenance, anchor typing, schema) → `0.3` (agreements, digest binding, verification receipts v1) → `0.4` (bound chains, hostile-input hardening, conformance table) → `0.5` (local authority, sandbox profiles, state commitments, duplicate-member rejection) → `0.5.4` (strict RFC 3339 calendar bounds and wire spelling) → `0.5.5` (verifier performance optimization pass, Rust `0.5.3`) → `0.5.6` (PyPI `0.5.6` / crates.io `0.5.4`; JS `0.1.3` on `main`, npm `0.1.2` latest).
 - **Implementations:**
   - Python: `continuity_receipt/` — primary reference implementation with full CLI tooling and PACMI evaluator.
   - Rust: `rust/` — high-performance verifier crate with identical verdict/error semantics.
   - JavaScript: `js/` — TypeScript / JS npm package (`continuity-receipt`).
 - **Standards context (`CPR-05` / `DEC-21`):** The format is developed as a contribution to the emerging neutral layer for verifiable agentic computing (IETF SCITT and W3C Agent Identity & Memory Interoperability CG). The IETF draft and `SCITT_MAPPING.md` are **design-only** specifications today: the five wire-integration work items (exact registered bytes, COSE Sign1 envelope, receipt conveyance, Transparency Service policy, and byte-level COSE test vectors) are explicitly scheduled as future work rather than claimed as shipped code in `0.5.x`.
-- **Hosted verifier & anchored-chain corpus notes (`CPR-03`, `CPR-04`):** The hosted verifier (`https://api.whitemagic.dev/verify`) tracks the published PyPI `continuity-receipt` release line (`0.5.4`) and accepts both pure `continuity-receipt/0.1–0.6` bundles and WhiteMagic Gen 3 hybrid `0.5` bundles (`profile_spec: "continuity-receipt/0.5#session" | "continuity-receipt/0.5#state_transition"`). The 14-case anchored-chain evaluation report in `ANCHORING.md` is recorded as project-authored benchmark evidence; reproducible offline anchor/head verification vectors (`10a–10c`, `25a–25f`) live in `vectors/`.
+- **Hosted verifier & anchored-chain corpus notes (`CPR-03`, `CPR-04`):** The hosted verifier (`https://api.whitemagic.dev/verify`) tracks the published PyPI `continuity-receipt` release line and accepts both pure `continuity-receipt/0.1–0.6` bundles and WhiteMagic Gen 3 hybrid `0.5` bundles (`profile_spec: "continuity-receipt/0.5#session" | "continuity-receipt/0.5#state_transition"`). The 14-case anchored-chain evaluation report in `ANCHORING.md` is recorded as project-authored benchmark evidence; reproducible offline anchor/head verification vectors (`10a–10c`, `25a–25f`) live in `vectors/`. The 14-case anchored-chain evaluation report in `ANCHORING.md` is recorded as project-authored benchmark evidence; reproducible offline anchor/head verification vectors (`10a–10c`, `25a–25f`) live in `vectors/`.
 
 ## The stack
 
