@@ -14,6 +14,7 @@ pub mod disclose;
 pub mod mldsa87;
 pub mod revocations;
 pub mod scitt;
+pub mod slhdsa128s;
 pub mod stiefel_ns3s;
 pub mod strict_json;
 pub mod verification;

@@ -36,7 +36,14 @@ ripemd = "0.1"
 bs58 = "0.5"
 base64 = "0.23"
 fips204 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+fips205 = { version = "0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
 getrandom = "0.4"
 
 [dev-dependencies]
 proptest = "1.12.0"
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
