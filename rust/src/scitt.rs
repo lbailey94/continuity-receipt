@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::didkey;
 use crate::mldsa87;
+use crate::slhdsa128s;
 
 pub const MEDIA_TYPE_SIGNED_STATEMENT: &str = "application/scitt-statement+cose";
 pub const MEDIA_TYPE_SCITT_RECEIPT: &str = "application/scitt-receipt+cose";
@@ -510,6 +511,8 @@ fn verify_envelope(
     external_aad: &[u8],
     mldsa87_provider: Option<&dyn mldsa87::MlDsa87Provider>,
     mldsa87_public_key: Option<&[u8]>,
+    slhdsa128s_provider: Option<&dyn slhdsa128s::SlhDsa128sProvider>,
+    slhdsa128s_public_key: Option<&[u8]>,
 ) -> (CoseVerifyResult, Vec<(CborValue, CborValue)>, Vec<u8>) {
     let mut res = CoseVerifyResult::empty();
     let (protected_bstr, unprotected, payload_bstr, sig_bytes, protected_map) =
@@ -529,14 +532,20 @@ fn verify_envelope(
     };
     res.cose_alg = Some(cose_alg);
 
-    let Some(alg_name) = didkey::cose_id_to_sig_alg(cose_alg) else {
+    let alg_name = if cose_alg == slhdsa128s::SLH_DSA_SHA2_128S_COSE_ALG {
+        slhdsa128s::SLH_DSA_SHA2_128S_ALG_NAME
+    } else if let Some(name) = didkey::cose_id_to_sig_alg(cose_alg) {
+        name
+    } else {
         res.errors.push(format!("unknown_algorithm:{cose_alg}"));
         return (res, unprotected, payload_bstr);
     };
     res.alg = Some(alg_name.to_string());
     let use_mldsa87 = alg_name == mldsa87::ML_DSA_87_ALG_NAME
         && (mldsa87_provider.is_some() || mldsa87_public_key.is_some());
-    if !didkey::ENABLED_SIG_ALGS.contains(&alg_name) && !use_mldsa87 {
+    let use_slhdsa128s = alg_name == slhdsa128s::SLH_DSA_SHA2_128S_ALG_NAME
+        && (slhdsa128s_provider.is_some() || slhdsa128s_public_key.is_some());
+    if !didkey::ENABLED_SIG_ALGS.contains(&alg_name) && !use_mldsa87 && !use_slhdsa128s {
         res.errors.push(format!("algorithm_not_enabled:{alg_name}"));
         return (res, unprotected, payload_bstr);
     }
@@ -602,6 +611,24 @@ fn verify_envelope(
             return (res, unprotected, payload_bstr);
         };
         match mldsa87::verify_mldsa87_bound(mldsa87_provider, &kid_did, pk, &to_sign, &sig_bytes) {
+            Ok(true) => res.valid = true,
+            Ok(false) => res.errors.push("bad_signature".to_string()),
+            Err(err) => res.errors.push(err.to_string()),
+        }
+        return (res, unprotected, payload_bstr);
+    }
+    if use_slhdsa128s {
+        let Some(pk) = slhdsa128s_public_key else {
+            res.errors.push("missing_slhdsa128s_public_key".to_string());
+            return (res, unprotected, payload_bstr);
+        };
+        match slhdsa128s::verify_slhdsa128s_bound(
+            slhdsa128s_provider,
+            &kid_did,
+            pk,
+            &to_sign,
+            &sig_bytes,
+        ) {
             Ok(true) => res.valid = true,
             Ok(false) => res.errors.push("bad_signature".to_string()),
             Err(err) => res.errors.push(err.to_string()),
@@ -705,7 +732,8 @@ pub fn verify_cose_sign1_statement(
     expected_issuer_did: Option<&str>,
     external_aad: &[u8],
 ) -> CoseVerifyResult {
-    let (res, _, _) = verify_envelope(cose_bytes, expected_issuer_did, external_aad, None, None);
+    let (res, _, _) =
+        verify_envelope(cose_bytes, expected_issuer_did, external_aad, None, None, None, None);
     res
 }
 
@@ -722,8 +750,176 @@ pub fn verify_cose_sign1_statement_with_provider(
         external_aad,
         mldsa87_provider,
         mldsa87_public_key,
+        None,
+        None,
     );
     res
+}
+
+pub fn emit_cose_sign1_statement_slhdsa128s(
+    payload_bytes: &[u8],
+    seed: &[u8],
+    public_key: &[u8],
+    slhdsa128s_provider: Option<&dyn slhdsa128s::SlhDsa128sProvider>,
+    meta: &CoseStatementMetadata<'_>,
+) -> Result<Vec<u8>, String> {
+    let kid_did = slhdsa128s::slhdsa128s_kid_from_pubkey(public_key).map_err(|e| e.to_string())?;
+    let mut cwt = vec![(CborValue::Unsigned(CWT_ISS as u64), CborValue::Text(kid_did.clone()))];
+    if let Some(sub_val) = meta.sub {
+        cwt.push((CborValue::Unsigned(CWT_SUB as u64), CborValue::Text(sub_val.to_string())));
+    }
+    if meta.iat != 0 {
+        let iat_val = if meta.iat >= 0 {
+            CborValue::Unsigned(meta.iat as u64)
+        } else {
+            CborValue::Negative(meta.iat as i128)
+        };
+        cwt.push((CborValue::Unsigned(CWT_IAT as u64), iat_val));
+    }
+    let protected_map = CborValue::Map(vec![
+        (
+            CborValue::Unsigned(HDR_ALG as u64),
+            CborValue::Negative(slhdsa128s::SLH_DSA_SHA2_128S_COSE_ALG as i128),
+        ),
+        (
+            CborValue::Unsigned(HDR_CONTENT_TYPE as u64),
+            CborValue::Text(meta.content_type.to_string()),
+        ),
+        (
+            CborValue::Unsigned(HDR_KID as u64),
+            CborValue::Bytes(kid_did.into_bytes()),
+        ),
+        (
+            CborValue::Unsigned(HDR_CWT_CLAIMS as u64),
+            CborValue::Map(cwt),
+        ),
+    ]);
+    let protected_bstr = cbor_encode(&protected_map).map_err(|e| e.to_string())?;
+    let to_sign =
+        sig_structure(&protected_bstr, payload_bytes, meta.external_aad).map_err(|e| e.to_string())?;
+    let sig_bytes = slhdsa128s::sign_slhdsa128s(slhdsa128s_provider, seed, &to_sign)
+        .map_err(|e| e.to_string())?;
+    cbor_encode(&CborValue::Tag(
+        COSE_SIGN1_TAG,
+        Box::new(CborValue::Array(vec![
+            CborValue::Bytes(protected_bstr),
+            CborValue::Map(Vec::new()),
+            CborValue::Bytes(payload_bytes.to_vec()),
+            CborValue::Bytes(sig_bytes),
+        ])),
+    ))
+    .map_err(|e| e.to_string())
+}
+
+pub fn verify_cose_sign1_statement_slhdsa128s(
+    cose_bytes: &[u8],
+    expected_issuer_did: Option<&str>,
+    external_aad: &[u8],
+    slhdsa128s_provider: Option<&dyn slhdsa128s::SlhDsa128sProvider>,
+    slhdsa128s_public_key: Option<&[u8]>,
+) -> CoseVerifyResult {
+    let (res, _, _) = verify_envelope(
+        cose_bytes,
+        expected_issuer_did,
+        external_aad,
+        None,
+        None,
+        slhdsa128s_provider,
+        slhdsa128s_public_key,
+    );
+    res
+}
+
+/// Dual-layer F1' SCITT bundle: hot `ML-DSA-87` COSE_Sign1 statement (`alg=-50`)
+/// + cold archival `SLH-DSA-SHA2-128s` COSE_Sign1 seal (`alg=-61`) over the statement bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct F1PrimeScittBundle {
+    pub statement_cose: Vec<u8>,
+    pub archival_seal_cose: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct F1PrimeScittVerifyResult {
+    pub valid: bool,
+    pub hot_result: CoseVerifyResult,
+    pub archival_result: CoseVerifyResult,
+    pub errors: Vec<String>,
+}
+
+pub fn emit_f1_prime_scitt_bundle(
+    payload_bytes: &[u8],
+    mldsa87_seed: &[u8],
+    mldsa87_public_key: &[u8],
+    slhdsa128s_seed: &[u8],
+    slhdsa128s_public_key: &[u8],
+    meta: &CoseStatementMetadata<'_>,
+) -> Result<F1PrimeScittBundle, String> {
+    let statement_cose = emit_cose_sign1_statement_mldsa87(
+        payload_bytes,
+        mldsa87_seed,
+        mldsa87_public_key,
+        None,
+        meta,
+    )?;
+    let archival_meta = CoseStatementMetadata {
+        content_type: MEDIA_TYPE_SIGNED_STATEMENT,
+        sub: meta.sub,
+        iat: meta.iat,
+        external_aad: meta.external_aad,
+    };
+    let archival_seal_cose = emit_cose_sign1_statement_slhdsa128s(
+        &statement_cose,
+        slhdsa128s_seed,
+        slhdsa128s_public_key,
+        None,
+        &archival_meta,
+    )?;
+    Ok(F1PrimeScittBundle {
+        statement_cose,
+        archival_seal_cose,
+    })
+}
+
+pub fn verify_f1_prime_scitt_bundle(
+    bundle: &F1PrimeScittBundle,
+    mldsa87_public_key: &[u8],
+    slhdsa128s_public_key: &[u8],
+    external_aad: &[u8],
+) -> F1PrimeScittVerifyResult {
+    let hot_result = verify_cose_sign1_statement_with_provider(
+        &bundle.statement_cose,
+        None,
+        external_aad,
+        None,
+        Some(mldsa87_public_key),
+    );
+    let archival_result = verify_cose_sign1_statement_slhdsa128s(
+        &bundle.archival_seal_cose,
+        None,
+        external_aad,
+        None,
+        Some(slhdsa128s_public_key),
+    );
+    let mut errors = Vec::new();
+    for err in &hot_result.errors {
+        errors.push(format!("hot:{err}"));
+    }
+    for err in &archival_result.errors {
+        errors.push(format!("archival:{err}"));
+    }
+    // Verify the archival COSE_Sign1 payload digest matches SHA-256 of the hot statement_cose bytes.
+    let expected_stmt_digest = format!("sha256:{}", hex_lower(&sha256_bytes(&bundle.statement_cose)));
+    let digest_match = archival_result.payload_digest.as_deref() == Some(expected_stmt_digest.as_str());
+    if !digest_match {
+        errors.push("archival_statement_digest_mismatch".to_string());
+    }
+    let valid = hot_result.valid && archival_result.valid && digest_match;
+    F1PrimeScittVerifyResult {
+        valid,
+        hot_result,
+        archival_result,
+        errors,
+    }
 }
 
 pub fn verify_scitt_receipt(
@@ -756,6 +952,8 @@ pub fn verify_scitt_receipt_with_provider(
         external_aad,
         mldsa87_provider,
         mldsa87_public_key,
+        None,
+        None,
     );
     if !res.valid {
         return res;
