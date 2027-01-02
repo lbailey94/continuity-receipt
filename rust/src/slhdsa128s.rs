@@ -21,6 +21,10 @@ use crate::mldsa87::{
 
 pub const SLH_DSA_SHA2_128S_ALG_NAME: &str = "slh-dsa-sha2-128s";
 /// Provisional IANA COSE algorithm ID per IETF `draft-ietf-cose-sphincs-plus`.
+///
+/// Audit note (Wave 3): early draft revisions (`<= -10/-11`) proposed `-51`, whereas later
+/// `draft-ietf-cose-sphincs-plus` revisions moved `SLH-DSA-SHA2-128s` to `-61` (`-62` for
+/// `SLH-DSA-SHAKE-128s`) to avoid registry collisions. Do NOT regress `-61` to `-51`.
 pub const SLH_DSA_SHA2_128S_COSE_ALG: i64 = -61;
 pub const SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN: usize = slh_dsa_sha2_128s::PK_LEN;
 pub const SLH_DSA_SHA2_128S_SECRET_KEY_LEN: usize = slh_dsa_sha2_128s::SK_LEN;
