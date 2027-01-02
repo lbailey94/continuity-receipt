@@ -373,6 +373,26 @@ pub fn cbor_decode(data: &[u8]) -> Result<CborValue, CborError> {
     Ok(value)
 }
 
+/// Strict Core Deterministic Encoding (CDE / dCBOR, RFC 8949 §4.2) decoder.
+///
+/// Rejects:
+/// - indefinite-length items (additional info 31)
+/// - non-shortest integer/argument encodings
+/// - duplicate map keys
+/// - non-canonical map key ordering (must be strictly ascending bytewise encoded order)
+/// - trailing bytes after the top-level CBOR item
+/// - unsupported simple/float values outside `{false, true, null}`
+/// - invalid UTF-8 text strings
+pub fn cbor_decode_strict_cde(data: &[u8]) -> Result<CborValue, CborError> {
+    let value = cbor_decode(data)?;
+    // Verify canonical round-trip byte identity (catches any subtle encoding ambiguity).
+    let reencoded = cbor_encode(&value)?;
+    if reencoded.as_slice() != data {
+        return Err(CborError("non-canonical CDE/dCBOR encoding".to_string()));
+    }
+    Ok(value)
+}
+
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
@@ -1026,4 +1046,502 @@ pub fn verify_scitt_receipt_with_provider(
     res.merkle_root = Some(format!("sha256:{}", hex_lower(&computed)));
     res.valid = true;
     res
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 Frontier A: Strict Detached F1' SCITT + x402 Settlement Binding (CDE)
+// ---------------------------------------------------------------------------
+
+pub const X402_SCITT_DOMAIN_SEP: &str = "cpr:x402:scitt:v1";
+
+/// Validate a 32-byte transaction hash hex string (`0x`-prefixed optional, 64 hex chars).
+/// Rejects arbitrary unverified 64-hex strings unless `proof_verified == true`.
+pub fn validate_x402_tx_hash_hex(tx_hash_hex: &str, proof_verified: bool) -> Result<[u8; 32], String> {
+    if !proof_verified {
+        return Err("x402_tx_hash_unverified".to_string());
+    }
+    let clean = tx_hash_hex
+        .strip_prefix("0x")
+        .or_else(|| tx_hash_hex.strip_prefix("0X"))
+        .unwrap_or(tx_hash_hex);
+    if clean.len() != 64 {
+        return Err("x402_tx_hash_invalid_length".to_string());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(clean.as_bytes()[2 * i])
+            .ok_or_else(|| "x402_tx_hash_invalid_hex".to_string())?;
+        let lo = hex_nibble(clean.as_bytes()[2 * i + 1])
+            .ok_or_else(|| "x402_tx_hash_invalid_hex".to_string())?;
+        out[i] = (hi << 4) | lo;
+    }
+    if out.iter().all(|&b| b == 0) {
+        return Err("x402_tx_hash_zero".to_string());
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_eth_address_lower(addr: &str) -> Result<String, String> {
+    let clean = addr
+        .strip_prefix("0x")
+        .or_else(|| addr.strip_prefix("0X"))
+        .ok_or_else(|| "x402_asset_missing_0x_prefix".to_string())?;
+    if clean.len() != 40 || !clean.bytes().all(|b| hex_nibble(b).is_some()) {
+        return Err("x402_asset_invalid_address".to_string());
+    }
+    Ok(format!("0x{}", clean.to_ascii_lowercase()))
+}
+
+/// Strict `x402` settlement binding committed into COSE `external_aad` using deterministic CBOR (CDE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X402SettlementBinding {
+    pub domain_sep: String,
+    pub x402_network: String,
+    pub x402_asset: String,
+    pub x402_tx_hash: [u8; 32],
+    pub tx_hash_verified: bool,
+    pub payer: String,
+    pub pay_to: String,
+    pub value: u128,
+    pub valid_after: u64,
+    pub valid_before: u64,
+    pub nonce: [u8; 32],
+    pub payment_response_present: bool,
+}
+
+impl X402SettlementBinding {
+    /// Validate all settlement invariants and encode as deterministic CBOR (CDE) `external_aad`.
+    pub fn encode_x402_external_aad_cde(
+        &self,
+        payload_sha256: &[u8; 32],
+        allowlisted_contracts: &[&str],
+    ) -> Result<Vec<u8>, String> {
+        if self.domain_sep.is_empty() {
+            return Err("x402_missing_domain_sep".to_string());
+        }
+        if !self.payment_response_present {
+            return Err("x402_missing_payment_response".to_string());
+        }
+        if !self.tx_hash_verified {
+            return Err("x402_tx_hash_unverified".to_string());
+        }
+        if self.x402_tx_hash.iter().all(|&b| b == 0) {
+            return Err("x402_tx_hash_zero".to_string());
+        }
+        // Validate CAIP-2 network identifier (e.g. "eip155:8453")
+        let mut net_parts = self.x402_network.split(':');
+        let ns = net_parts.next().unwrap_or("");
+        let ref_id = net_parts.next().unwrap_or("");
+        if ns.is_empty() || ref_id.is_empty() || net_parts.next().is_some() {
+            return Err("x402_invalid_caip2_network".to_string());
+        }
+        // Normalize asset contract address to lowercase 0x-hex and enforce allowlist
+        let asset_norm = normalize_eth_address_lower(&self.x402_asset)?;
+        let allowed = allowlisted_contracts
+            .iter()
+            .filter_map(|c| normalize_eth_address_lower(c).ok())
+            .any(|c| c == asset_norm);
+        if !allowed {
+            return Err(format!("x402_asset_not_allowlisted:{asset_norm}"));
+        }
+        let payer_norm = normalize_eth_address_lower(&self.payer)?;
+        let pay_to_norm = normalize_eth_address_lower(&self.pay_to)?;
+        if self.value == 0 {
+            return Err("x402_value_zero".to_string());
+        }
+        if self.valid_before <= self.valid_after {
+            return Err("x402_invalid_validity_window".to_string());
+        }
+        if self.nonce.iter().all(|&b| b == 0) {
+            return Err("x402_nonce_zero".to_string());
+        }
+
+        let map = CborValue::Map(vec![
+            (
+                CborValue::Text("domain_sep".to_string()),
+                CborValue::Text(self.domain_sep.clone()),
+            ),
+            (
+                CborValue::Text("nonce".to_string()),
+                CborValue::Bytes(self.nonce.to_vec()),
+            ),
+            (
+                CborValue::Text("pay_to".to_string()),
+                CborValue::Text(pay_to_norm),
+            ),
+            (
+                CborValue::Text("payer".to_string()),
+                CborValue::Text(payer_norm),
+            ),
+            (
+                CborValue::Text("payload_sha256".to_string()),
+                CborValue::Bytes(payload_sha256.to_vec()),
+            ),
+            (
+                CborValue::Text("payment_response_present".to_string()),
+                CborValue::Bool(self.payment_response_present),
+            ),
+            (
+                CborValue::Text("valid_after".to_string()),
+                CborValue::Unsigned(self.valid_after),
+            ),
+            (
+                CborValue::Text("valid_before".to_string()),
+                CborValue::Unsigned(self.valid_before),
+            ),
+            (
+                CborValue::Text("value".to_string()),
+                CborValue::Bytes(self.value.to_be_bytes().to_vec()),
+            ),
+            (
+                CborValue::Text("x402_asset".to_string()),
+                CborValue::Text(asset_norm),
+            ),
+            (
+                CborValue::Text("x402_network".to_string()),
+                CborValue::Text(self.x402_network.clone()),
+            ),
+            (
+                CborValue::Text("x402_tx_hash".to_string()),
+                CborValue::Bytes(self.x402_tx_hash.to_vec()),
+            ),
+        ]);
+        cbor_encode(&map).map_err(|e| e.to_string())
+    }
+}
+
+/// Replay guard rejecting reused 32-byte `x402` settlement nonces.
+#[derive(Debug, Clone, Default)]
+pub struct NonceReplayGuard {
+    seen: std::collections::HashSet<[u8; 32]>,
+}
+
+impl NonceReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn contains(&self, nonce: &[u8; 32]) -> bool {
+        self.seen.contains(nonce)
+    }
+
+    pub fn check_and_insert(&mut self, nonce: &[u8; 32]) -> Result<(), String> {
+        if !self.seen.insert(*nonce) {
+            return Err("x402_nonce_replayed".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn sig_structure_detached(protected_bstr: &[u8], external_aad: &[u8]) -> Result<Vec<u8>, CborError> {
+    cbor_encode(&CborValue::Array(vec![
+        CborValue::Text("Signature1".to_string()),
+        CborValue::Bytes(protected_bstr.to_vec()),
+        CborValue::Bytes(external_aad.to_vec()),
+        CborValue::Bytes(Vec::new()),
+    ]))
+}
+
+fn unwrap_cose_sign1_detached_strict(
+    cose_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<(CborValue, CborValue)>, Vec<u8>, Vec<(CborValue, CborValue)>), CborError> {
+    let obj = cbor_decode_strict_cde(cose_bytes)?;
+    let CborValue::Tag(tag, inner) = obj else {
+        return Err(CborError("expected CBOR tag 18 (#6.18 COSE_Sign1)".to_string()));
+    };
+    if tag != COSE_SIGN1_TAG {
+        return Err(CborError(format!("expected CBOR tag 18 (#6.18), got tag {tag}")));
+    }
+    let CborValue::Array(arr) = *inner else {
+        return Err(CborError("COSE_Sign1 must be a 4-element array".to_string()));
+    };
+    if arr.len() != 4 {
+        return Err(CborError("COSE_Sign1 must be a 4-element array".to_string()));
+    }
+    let mut iter = arr.into_iter();
+    let CborValue::Bytes(protected_bstr) = iter.next().unwrap() else {
+        return Err(CborError("COSE_Sign1 protected header must be bstr".to_string()));
+    };
+    let CborValue::Map(unprotected) = iter.next().unwrap() else {
+        return Err(CborError("COSE_Sign1 unprotected header must be map".to_string()));
+    };
+    if !matches!(iter.next().unwrap(), CborValue::Null) {
+        return Err(CborError("detached COSE_Sign1 payload slot must be null".to_string()));
+    }
+    let CborValue::Bytes(sig_bytes) = iter.next().unwrap() else {
+        return Err(CborError("COSE_Sign1 signature must be bstr".to_string()));
+    };
+    let protected_map = if protected_bstr.is_empty() {
+        Vec::new()
+    } else {
+        match cbor_decode_strict_cde(&protected_bstr)? {
+            CborValue::Map(m) => m,
+            _ => return Err(CborError("COSE_Sign1 decoded protected header must be map".to_string())),
+        }
+    };
+    Ok((protected_bstr, unprotected, sig_bytes, protected_map))
+}
+
+/// Emit a detached dual-layer F1' SCITT bundle:
+/// - Hot `ML-DSA-87` COSE_Sign1 (`#6.18`, `alg=-50`, `payload = null` on wire) with raw payload
+///   SHA-256 bound inside CDE-encoded `external_aad` (via [`X402SettlementBinding`]).
+/// - Cold archival `SLH-DSA-SHA2-128s` COSE_Sign1 (`#6.18`, `alg=-61`) sealing `statement_cose`.
+pub fn emit_f1_prime_detached_scitt_bundle(
+    raw_payload: &[u8],
+    mldsa87_seed: &[u8],
+    mldsa87_public_key: &[u8],
+    slhdsa128s_seed: &[u8],
+    slhdsa128s_public_key: &[u8],
+    binding: &X402SettlementBinding,
+    allowlisted_contracts: &[&str],
+    content_type: &str,
+    sub: Option<&str>,
+    iat: i64,
+) -> Result<F1PrimeScittBundle, String> {
+    let payload_sha256 = sha256_bytes(raw_payload);
+    let external_aad = binding.encode_x402_external_aad_cde(&payload_sha256, allowlisted_contracts)?;
+
+    let kid_did = mldsa87::mldsa87_kid_from_pubkey(mldsa87_public_key).map_err(|e| e.to_string())?;
+    let mut cwt = vec![(CborValue::Unsigned(CWT_ISS as u64), CborValue::Text(kid_did.clone()))];
+    if let Some(sub_val) = sub {
+        cwt.push((CborValue::Unsigned(CWT_SUB as u64), CborValue::Text(sub_val.to_string())));
+    }
+    if iat != 0 {
+        let iat_val = if iat >= 0 {
+            CborValue::Unsigned(iat as u64)
+        } else {
+            CborValue::Negative(iat as i128)
+        };
+        cwt.push((CborValue::Unsigned(CWT_IAT as u64), iat_val));
+    }
+    let protected_map = CborValue::Map(vec![
+        (
+            CborValue::Unsigned(HDR_ALG as u64),
+            CborValue::Negative(mldsa87::ML_DSA_87_COSE_ALG as i128),
+        ),
+        (
+            CborValue::Unsigned(HDR_CONTENT_TYPE as u64),
+            CborValue::Text(content_type.to_string()),
+        ),
+        (
+            CborValue::Unsigned(HDR_KID as u64),
+            CborValue::Bytes(kid_did.into_bytes()),
+        ),
+        (
+            CborValue::Unsigned(HDR_CWT_CLAIMS as u64),
+            CborValue::Map(cwt),
+        ),
+    ]);
+    let protected_bstr = cbor_encode(&protected_map).map_err(|e| e.to_string())?;
+    let to_sign = sig_structure_detached(&protected_bstr, &external_aad).map_err(|e| e.to_string())?;
+    let sig_bytes = mldsa87::sign_mldsa87(None, mldsa87_seed, &to_sign).map_err(|e| e.to_string())?;
+    let statement_cose = cbor_encode(&CborValue::Tag(
+        COSE_SIGN1_TAG,
+        Box::new(CborValue::Array(vec![
+            CborValue::Bytes(protected_bstr),
+            CborValue::Map(Vec::new()),
+            CborValue::Null,
+            CborValue::Bytes(sig_bytes),
+        ])),
+    ))
+    .map_err(|e| e.to_string())?;
+
+    let archival_meta = CoseStatementMetadata {
+        content_type: MEDIA_TYPE_SIGNED_STATEMENT,
+        sub,
+        iat,
+        external_aad: &external_aad,
+    };
+    let archival_seal_cose = emit_cose_sign1_statement_slhdsa128s(
+        &statement_cose,
+        slhdsa128s_seed,
+        slhdsa128s_public_key,
+        None,
+        &archival_meta,
+    )?;
+    Ok(F1PrimeScittBundle {
+        statement_cose,
+        archival_seal_cose,
+    })
+}
+
+/// Strictly verify a detached dual-layer F1' SCITT bundle with CDE/dCBOR enforcement,
+/// mandatory `#6.18` tag, `payload = null`, `x402` settlement binding in `external_aad`,
+/// and nonce replay protection.
+pub fn verify_f1_prime_detached_scitt_bundle(
+    bundle: &F1PrimeScittBundle,
+    raw_payload: &[u8],
+    mldsa87_public_key: &[u8],
+    slhdsa128s_public_key: &[u8],
+    binding: &X402SettlementBinding,
+    allowlisted_contracts: &[&str],
+    nonce_guard: &mut NonceReplayGuard,
+) -> F1PrimeScittVerifyResult {
+    let mut hot_result = CoseVerifyResult::empty();
+    let mut archival_result = CoseVerifyResult::empty();
+    let mut errors = Vec::new();
+
+    if nonce_guard.contains(&binding.nonce) {
+        errors.push("x402_nonce_replayed".to_string());
+        return F1PrimeScittVerifyResult {
+            valid: false,
+            hot_result,
+            archival_result,
+            errors,
+        };
+    }
+
+    let payload_sha256 = sha256_bytes(raw_payload);
+    let external_aad = match binding.encode_x402_external_aad_cde(&payload_sha256, allowlisted_contracts) {
+        Ok(aad) => aad,
+        Err(e) => {
+            errors.push(e);
+            return F1PrimeScittVerifyResult {
+                valid: false,
+                hot_result,
+                archival_result,
+                errors,
+            };
+        }
+    };
+
+    // Strict CDE + #6.18 + payload==Null check on hot detached COSE_Sign1
+    let (protected_bstr, _unprotected, sig_bytes, protected_map) =
+        match unwrap_cose_sign1_detached_strict(&bundle.statement_cose) {
+            Ok(parts) => parts,
+            Err(e) => {
+                let msg = format!("hot:cbor_invalid:{e}");
+                hot_result.errors.push(e.to_string());
+                errors.push(msg);
+                return F1PrimeScittVerifyResult {
+                    valid: false,
+                    hot_result,
+                    archival_result,
+                    errors,
+                };
+            }
+        };
+
+    hot_result.payload_digest = Some(format!("sha256:{}", hex_lower(&payload_sha256)));
+    let cose_alg = map_get_int(&protected_map, HDR_ALG).and_then(CborValue::as_i64);
+    hot_result.cose_alg = cose_alg;
+    if cose_alg != Some(mldsa87::ML_DSA_87_COSE_ALG) {
+        let msg = "hot:unexpected_alg".to_string();
+        hot_result.errors.push("unexpected_alg".to_string());
+        errors.push(msg);
+        return F1PrimeScittVerifyResult {
+            valid: false,
+            hot_result,
+            archival_result,
+            errors,
+        };
+    }
+    hot_result.alg = Some(mldsa87::ML_DSA_87_ALG_NAME.to_string());
+
+    if let Some(cty) = map_get_int(&protected_map, HDR_CONTENT_TYPE).and_then(CborValue::as_text) {
+        hot_result.content_type = Some(cty.to_string());
+    }
+    let Some(kid_raw) = map_get_int(&protected_map, HDR_KID).and_then(CborValue::as_bytes) else {
+        hot_result.errors.push("missing_or_invalid_kid".to_string());
+        errors.push("hot:missing_or_invalid_kid".to_string());
+        return F1PrimeScittVerifyResult {
+            valid: false,
+            hot_result,
+            archival_result,
+            errors,
+        };
+    };
+    let Ok(kid_did) = std::str::from_utf8(kid_raw) else {
+        hot_result.errors.push("invalid_kid_utf8".to_string());
+        errors.push("hot:invalid_kid_utf8".to_string());
+        return F1PrimeScittVerifyResult {
+            valid: false,
+            hot_result,
+            archival_result,
+            errors,
+        };
+    };
+    hot_result.kid = Some(kid_did.to_string());
+
+    let to_sign = match sig_structure_detached(&protected_bstr, &external_aad) {
+        Ok(b) => b,
+        Err(e) => {
+            hot_result.errors.push(e.to_string());
+            errors.push(format!("hot:cbor_invalid:{e}"));
+            return F1PrimeScittVerifyResult {
+                valid: false,
+                hot_result,
+                archival_result,
+                errors,
+            };
+        }
+    };
+    match mldsa87::verify_mldsa87_bound(None, kid_did, mldsa87_public_key, &to_sign, &sig_bytes) {
+        Ok(true) => hot_result.valid = true,
+        Ok(false) => {
+            hot_result.errors.push("bad_signature".to_string());
+            errors.push("hot:bad_signature".to_string());
+        }
+        Err(e) => {
+            hot_result.errors.push(e.to_string());
+            errors.push(format!("hot:{e}"));
+        }
+    }
+
+    // Strict CDE check on archival envelope bytes before cryptographic verification
+    if let Err(e) = cbor_decode_strict_cde(&bundle.archival_seal_cose) {
+        archival_result.errors.push(e.to_string());
+        errors.push(format!("archival:cbor_invalid:{e}"));
+        return F1PrimeScittVerifyResult {
+            valid: false,
+            hot_result,
+            archival_result,
+            errors,
+        };
+    }
+    archival_result = verify_cose_sign1_statement_slhdsa128s(
+        &bundle.archival_seal_cose,
+        None,
+        &external_aad,
+        None,
+        Some(slhdsa128s_public_key),
+    );
+    for err in &archival_result.errors {
+        errors.push(format!("archival:{err}"));
+    }
+
+    let expected_stmt_digest = format!("sha256:{}", hex_lower(&sha256_bytes(&bundle.statement_cose)));
+    let digest_match = archival_result.payload_digest.as_deref() == Some(expected_stmt_digest.as_str());
+    if !digest_match {
+        errors.push("archival_statement_digest_mismatch".to_string());
+    }
+
+    let valid = hot_result.valid && archival_result.valid && digest_match;
+    if valid {
+        if let Err(e) = nonce_guard.check_and_insert(&binding.nonce) {
+            errors.push(e);
+            return F1PrimeScittVerifyResult {
+                valid: false,
+                hot_result,
+                archival_result,
+                errors,
+            };
+        }
+    }
+
+    F1PrimeScittVerifyResult {
+        valid,
+        hot_result,
+        archival_result,
+        errors,
+    }
 }
