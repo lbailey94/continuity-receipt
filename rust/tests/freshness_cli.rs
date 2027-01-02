@@ -10,7 +10,7 @@ const WRONG_HEAD: &str = "sha256:00000000000000000000000000000000000000000000000
 
 fn vector_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
+        .join("fixtures")
         .join("vectors")
         .join(name)
 }
