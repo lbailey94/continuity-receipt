@@ -1,7 +1,7 @@
-//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH> ...] [--expected-head <DIGEST>]`.
+//! CLI: `continuity-receipt-verify <bundle.json> [--require-anchor] [--require-freshness] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH> ...] [--expected-head <DIGEST>]`.
 //!
 //! Prints the same JSON shape as `python3 -m continuity_receipt.verify` and
-//! exits `0` iff the verdict is `TRUSTED`, else `1`.
+//! exits `0` iff the final verdict is `TRUSTED`, else `1`.
 
 use std::process::ExitCode;
 
@@ -11,7 +11,7 @@ use continuity_receipt::strict_json;
 use continuity_receipt::verify::{verify_bundle_with_options, VerifyOptions, VerifyResult};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH>] [--expected-head <DIGEST>]";
+const USAGE: &str = "usage: continuity-receipt-verify <bundle.json> [--require-anchor] [--require-freshness] [--fail-fast] [--eval-time <RFC3339-UTC>] [--revocations <PATH>] [--expected-head <DIGEST>]";
 
 fn compute_bundle_head_digest(bundle: &Value) -> Option<String> {
     if let Some(digest) = bundle
@@ -31,6 +31,7 @@ fn compute_bundle_head_digest(bundle: &Value) -> Option<String> {
 fn main() -> ExitCode {
     let mut bundle_path: Option<String> = None;
     let mut require_anchor = false;
+    let mut require_freshness = false;
     let mut fail_fast = false;
     let mut eval_time: Option<String> = None;
     let mut expected_head: Option<String> = None;
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
         }
         match argument.as_str() {
             "--require-anchor" => require_anchor = true,
+            "--require-freshness" => require_freshness = true,
             "--fail-fast" => fail_fast = true,
             "--eval-time" => {
                 let Some(value) = args.next() else {
@@ -172,6 +174,7 @@ fn main() -> ExitCode {
     );
     let mut output = result.as_dict();
     let mut head_ok = true;
+    let mut freshness = "unpinned";
     if let Some(expected_raw) = expected_head.as_deref() {
         let norm_expected = if expected_raw.starts_with("sha256:") {
             expected_raw.to_string()
@@ -183,9 +186,18 @@ fn main() -> ExitCode {
         let actual = compute_bundle_head_digest(&bundle);
         if !is_valid_hex || actual.as_deref() != Some(norm_expected.to_ascii_lowercase().as_str()) {
             head_ok = false;
+            freshness = "head_mismatch";
             if let Some(obj) = output.as_object_mut() {
                 obj.insert(
                     "verdict".to_string(),
+                    Value::String("UNTRUSTED_HEAD_MISMATCH".to_string()),
+                );
+                obj.insert(
+                    "closed_verdict".to_string(),
+                    Value::String("UNTRUSTED".to_string()),
+                );
+                obj.insert(
+                    "reason_code".to_string(),
                     Value::String("UNTRUSTED_HEAD_MISMATCH".to_string()),
                 );
                 let errs = obj
@@ -201,6 +213,8 @@ fn main() -> ExitCode {
                     }));
                 }
             }
+        } else {
+            freshness = "pinned";
         }
         if let Some(summary) = output
             .as_object_mut()
@@ -212,9 +226,43 @@ fn main() -> ExitCode {
                 summary.insert("actual_head_digest".to_string(), Value::String(a));
             }
         }
+    } else if output
+        .get("summary")
+        .and_then(|s| s.get("chain_head"))
+        .and_then(|h| h.get("anchored"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        freshness = "declared_anchor_unverified";
     }
+    if let Some(obj) = output.as_object_mut() {
+        obj.insert("freshness".to_string(), Value::String(freshness.to_string()));
+        if require_freshness
+            && head_ok
+            && obj.get("verdict").and_then(Value::as_str) == Some("TRUSTED")
+            && freshness != "pinned"
+        {
+            let reason = if freshness == "declared_anchor_unverified" {
+                "head_anchor_unverified"
+            } else {
+                "unpinned_rollback"
+            };
+            obj.insert("verdict".to_string(), Value::String("PROVISIONAL".to_string()));
+            let prov = obj
+                .entry("provisional_reasons".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = prov.as_array_mut() {
+                arr.push(Value::String(reason.to_string()));
+            }
+        }
+    }
+    let final_verdict = output
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("UNTRUSTED");
+    let ok = head_ok && final_verdict == "TRUSTED";
     print_json(&output);
-    if head_ok && result.verdict() == "TRUSTED" {
+    if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

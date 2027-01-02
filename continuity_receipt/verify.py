@@ -1902,6 +1902,11 @@ def main(argv=None) -> int:
         metavar="DIGEST",
         help="fail closed unless the bundle head matches this sha256 digest (bare hex or sha256:...)",
     )
+    parser.add_argument(
+        "--require-freshness",
+        action="store_true",
+        help="SCITT-02 freshness mode: return PROVISIONAL (exit 1) unless --expected-head matches",
+    )
     args = parser.parse_args(argv)
 
     external = None
@@ -1984,6 +1989,7 @@ def main(argv=None) -> int:
     )
     output = result.as_dict()
     head_ok = True
+    freshness = "unpinned"
     if args.expected_head is not None:
         expected_raw = args.expected_head
         norm_expected = (
@@ -1995,7 +2001,10 @@ def main(argv=None) -> int:
         actual = _compute_bundle_head_digest(bundle)
         if not is_valid_hex or actual != norm_expected.lower():
             head_ok = False
+            freshness = "head_mismatch"
             output["verdict"] = "UNTRUSTED_HEAD_MISMATCH"
+            output["closed_verdict"] = "UNTRUSTED"
+            output["reason_code"] = "UNTRUSTED_HEAD_MISMATCH"
             output.setdefault("errors", []).append(
                 {
                     "code": "expected_head_mismatch",
@@ -2005,13 +2014,37 @@ def main(argv=None) -> int:
                     ),
                 }
             )
+        else:
+            freshness = "pinned"
         summary = output.get("summary")
         if isinstance(summary, dict):
             summary["expected_head_match"] = head_ok
             if actual is not None:
                 summary["actual_head_digest"] = actual
+    else:
+        summary = output.get("summary")
+        if (
+            isinstance(summary, dict)
+            and isinstance(summary.get("chain_head"), dict)
+            and summary["chain_head"].get("anchored")
+        ):
+            freshness = "declared_anchor_unverified"
+    output["freshness"] = freshness
+    if (
+        args.require_freshness
+        and head_ok
+        and output.get("verdict") == "TRUSTED"
+        and freshness != "pinned"
+    ):
+        reason = (
+            "head_anchor_unverified"
+            if freshness == "declared_anchor_unverified"
+            else "unpinned_rollback"
+        )
+        output["verdict"] = "PROVISIONAL"
+        output.setdefault("provisional_reasons", []).append(reason)
     print(json.dumps(output, indent=2))
-    return 0 if (head_ok and result.verdict == "TRUSTED") else 1
+    return 0 if (head_ok and output.get("verdict") == "TRUSTED") else 1
 
 
 if __name__ == "__main__":

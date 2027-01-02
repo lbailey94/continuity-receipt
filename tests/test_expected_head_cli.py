@@ -33,8 +33,38 @@ def test_omitted_expected_head_leaves_summary_unchanged():
     assert code == 0
     data = json.loads(stdout)
     assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "unpinned"
     assert "expected_head_match" not in data["summary"]
     assert "actual_head_digest" not in data["summary"]
+
+
+def test_require_freshness_unpinned_returns_provisional():
+    code, stdout, _ = _run_cli(str(HAPPY_BUNDLE), "--require-freshness")
+    assert code == 1
+    data = json.loads(stdout)
+    assert data["verdict"] == "PROVISIONAL"
+    assert data["freshness"] == "unpinned"
+    assert "unpinned_rollback" in data["provisional_reasons"]
+
+
+def test_require_freshness_pinned_match_returns_trusted():
+    code, stdout, _ = _run_cli(
+        str(HAPPY_BUNDLE), "--expected-head", HAPPY_HEAD, "--require-freshness"
+    )
+    assert code == 0
+    data = json.loads(stdout)
+    assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "pinned"
+    assert data["summary"]["expected_head_match"] is True
+    assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
+
+
+def test_require_freshness_declared_anchor_without_pin_returns_provisional():
+    code, stdout, _ = _run_cli(str(CHAIN_HEAD_BUNDLE), "--require-freshness")
+    assert code == 1
+    data = json.loads(stdout)
+    assert data["verdict"] == "PROVISIONAL"
+    assert data["freshness"] in ("unpinned", "declared_anchor_unverified")
 
 
 def test_expected_head_match_prefixed():
@@ -42,6 +72,7 @@ def test_expected_head_match_prefixed():
     assert code == 0
     data = json.loads(stdout)
     assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "pinned"
     assert data["summary"]["expected_head_match"] is True
     assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
 
@@ -52,6 +83,7 @@ def test_expected_head_match_bare_and_equals_form():
     assert code == 0
     data = json.loads(stdout)
     assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "pinned"
     assert data["summary"]["expected_head_match"] is True
     assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
 
@@ -62,6 +94,7 @@ def test_expected_head_match_uppercase_hex():
     assert code == 0
     data = json.loads(stdout)
     assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "pinned"
     assert data["summary"]["expected_head_match"] is True
     assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
 
@@ -71,6 +104,9 @@ def test_expected_head_mismatch_fails_closed():
     assert code == 1
     data = json.loads(stdout)
     assert data["verdict"] == "UNTRUSTED_HEAD_MISMATCH"
+    assert data["closed_verdict"] == "UNTRUSTED"
+    assert data["reason_code"] == "UNTRUSTED_HEAD_MISMATCH"
+    assert data["freshness"] == "head_mismatch"
     assert data["summary"]["expected_head_match"] is False
     assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
     assert any(err["code"] == "expected_head_mismatch" for err in data["errors"])
@@ -83,6 +119,9 @@ def test_expected_head_malformed_digest_fails_closed():
     assert code == 1
     data = json.loads(stdout)
     assert data["verdict"] == "UNTRUSTED_HEAD_MISMATCH"
+    assert data["closed_verdict"] == "UNTRUSTED"
+    assert data["reason_code"] == "UNTRUSTED_HEAD_MISMATCH"
+    assert data["freshness"] == "head_mismatch"
     assert data["summary"]["expected_head_match"] is False
     assert data["summary"]["actual_head_digest"] == HAPPY_HEAD
     assert any(err["code"] == "expected_head_mismatch" for err in data["errors"])
@@ -93,6 +132,7 @@ def test_expected_head_untrusted_bundle_with_matching_head():
     assert code == 1
     data = json.loads(stdout)
     assert data["verdict"] == "UNTRUSTED"
+    assert data["freshness"] == "pinned"
     assert data["summary"]["expected_head_match"] is True
     assert data["summary"]["actual_head_digest"] == TAMPERED_HEAD
 
@@ -102,6 +142,7 @@ def test_expected_head_uses_chain_head_digest_when_present():
     assert code == 0
     data = json.loads(stdout)
     assert data["verdict"] == "TRUSTED"
+    assert data["freshness"] == "pinned"
     assert data["summary"]["expected_head_match"] is True
     assert data["summary"]["actual_head_digest"] == CHAIN_HEAD_DIGEST
 

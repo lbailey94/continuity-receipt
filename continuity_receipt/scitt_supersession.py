@@ -33,6 +33,7 @@ from typing import Any, Collection, Mapping, Sequence
 from . import canon, keys, mldsa87, scitt_cose, strict_json
 
 SUPERSESSION_PROFILE = "scitt.supersession.v1"
+DELEGATION_PROFILE = "scitt.supersession.delegation.v1"
 SUPERSESSION_RELATIONS: frozenset[str] = frozenset({"supersedes", "revokes", "amends"})
 
 # CBOR / JSON payload keys for typed bitemporal supersession statements
@@ -51,6 +52,12 @@ CLAIM_REASON = "reason"
 
 def _sha384_prefixed(data: bytes) -> str:
     return "sha384:" + hashlib.sha384(data).hexdigest()
+
+
+def compute_target_receipt_digest(receipt: Mapping[str, Any]) -> str:
+    """Compute the Section 5 ``sha256:`` canonical unsigned receipt digest."""
+    unsigned = {k: v for k, v in receipt.items() if k != "sig"}
+    return canon.sha256_prefixed(canon.canonical_bytes(unsigned))
 
 
 def parse_bitemporal_ts(value: Any) -> int:
@@ -89,6 +96,24 @@ class SupersessionStatement:
     target_id: str | None = None
     target_digest: str | None = None
     reason: str | None = None
+    log_seq: int | None = None
+    log_tree_size: int | None = None
+    log_root: str | None = None
+    log_anchored: bool = False
+
+
+@dataclass(frozen=True)
+class DelegationGrant:
+    """Signed SCITT supersession delegation authority grant."""
+
+    grant_id: str
+    grantor_kid: str
+    delegate_kid: str
+    domains: frozenset[str]
+    relations: frozenset[str]
+    claims: Mapping[str, Any] | frozenset[str] | None = None
+    valid_from: int | None = None
+    valid_until: int | None = None
 
 
 @dataclass
@@ -96,13 +121,16 @@ class SupersessionVerifyResult:
     """Structured result from offline bitemporal supersession chain verification."""
 
     valid: bool
-    status: str  # ACTIVE | SUPERSEDED | REVOKED | INVALID
+    status: str  # ACTIVE | SUPERSEDED | REVOKED | PROVISIONAL | INVALID
     head_statement_id: str | None = None
     active_statement_id: str | None = None
     chain_order: list[str] = field(default_factory=list)
     revoked_ids: list[str] = field(default_factory=list)
     superseded_ids: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    tx_time_anchored: bool = False
+    freshness: str = "unanchored"  # anchored | unanchored
+    provisional_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +142,9 @@ class SupersessionVerifyResult:
             "revoked_ids": list(self.revoked_ids),
             "superseded_ids": list(self.superseded_ids),
             "errors": list(self.errors),
+            "tx_time_anchored": self.tx_time_anchored,
+            "freshness": self.freshness,
+            "provisional_reasons": list(self.provisional_reasons),
         }
 
 
@@ -198,6 +229,205 @@ def emit_supersession_statement(
     if alg in (-8, -19):
         return scitt_cose.emit_cose_sign1_statement(dict(payload), signer, alg="ed25519")
     raise ValueError(f"unsupported COSE alg for supersession statement: {alg}")
+
+
+def build_delegation_grant_payload(
+    *,
+    grant_id: str,
+    delegate_kid: str,
+    domains: Sequence[str],
+    relations: Sequence[str],
+    claims: Mapping[str, Any] | Sequence[str] | None = None,
+    valid_from: int | str | None = None,
+    valid_until: int | str | None = None,
+) -> dict[str, Any]:
+    """Construct a signed delegation authority grant payload (Section 7)."""
+    if not isinstance(grant_id, str) or not grant_id.strip():
+        raise ValueError("grant_id must be a non-empty string")
+    if not isinstance(delegate_kid, str) or not delegate_kid.strip():
+        raise ValueError("delegate_kid must be a non-empty string")
+    if not domains or any(not isinstance(d, str) or not d.strip() for d in domains):
+        raise ValueError("domains must be a non-empty sequence of strings")
+    if not relations or any(r not in SUPERSESSION_RELATIONS for r in relations):
+        raise ValueError("relations must be a non-empty subset of SUPERSESSION_RELATIONS")
+    payload: dict[str, Any] = {
+        CLAIM_PROFILE: DELEGATION_PROFILE,
+        "grant_id": grant_id,
+        "delegate_kid": delegate_kid,
+        "domains": sorted(set(domains)),
+        "relations": sorted(set(relations)),
+    }
+    if claims is not None:
+        if isinstance(claims, Mapping):
+            payload["claims"] = dict(claims)
+        else:
+            payload["claims"] = sorted(set(str(c) for c in claims))
+    vf = parse_bitemporal_ts(valid_from) if valid_from is not None else None
+    vu = parse_bitemporal_ts(valid_until) if valid_until is not None else None
+    if vf is not None and vu is not None and vu < vf:
+        raise ValueError("valid_until cannot precede valid_from")
+    if vf is not None:
+        payload[CLAIM_VALID_FROM] = vf
+    if vu is not None:
+        payload[CLAIM_VALID_UNTIL] = vu
+    return payload
+
+
+def emit_delegation_grant(
+    payload: Mapping[str, Any],
+    signer: Any,
+    *,
+    alg: int = mldsa87.ML_DSA_87_COSE_ALG,
+    mldsa87_public_key: bytes | None = None,
+    mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
+) -> bytes:
+    """Sign a delegation authority grant as a COSE_Sign1 (#6.18) statement."""
+    gid = str(payload.get("grant_id", ""))
+    iat = int(payload.get(CLAIM_VALID_FROM, 0))
+    if alg == mldsa87.ML_DSA_87_COSE_ALG:
+        if mldsa87_public_key is None:
+            raise ValueError("mldsa87_public_key is required for ML-DSA-87 (alg=-50)")
+        payload_bytes = canon.canonical_bytes(dict(payload))
+        return scitt_cose.emit_cose_sign1_statement_mldsa87(
+            payload_bytes,
+            signer,
+            mldsa87_public_key,
+            provider=mldsa87_provider,
+            sub=gid,
+            iat=iat,
+        )
+    if alg in (-8, -19):
+        return scitt_cose.emit_cose_sign1_statement(dict(payload), signer, alg="ed25519")
+    raise ValueError(f"unsupported COSE alg for delegation grant: {alg}")
+
+
+def _decode_and_verify_delegation_grant(
+    cose_bytes: bytes,
+    *,
+    public_keys_by_kid: Mapping[str, bytes] | None = None,
+    mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
+) -> tuple[DelegationGrant | None, str | None]:
+    """Verify a COSE_Sign1 delegation grant envelope."""
+    try:
+        _protected_bstr, _unprotected, payload_bstr, _sig_bytes, protected = (
+            scitt_cose._unwrap_cose_sign1(cose_bytes)
+        )
+    except scitt_cose.CborError as exc:
+        return None, f"grant_cbor_error:{exc}"
+    cose_alg = protected.get(scitt_cose.HDR_ALG)
+    raw_kid = protected.get(scitt_cose.HDR_KID)
+    kid: str | None = None
+    if isinstance(raw_kid, (bytes, bytearray)):
+        try:
+            kid = bytes(raw_kid).decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "grant_invalid_kid_utf8"
+    elif isinstance(raw_kid, str):
+        kid = raw_kid
+    if not kid:
+        return None, "grant_missing_kid"
+    pk_bytes: bytes | None = None
+    if cose_alg == mldsa87.ML_DSA_87_COSE_ALG:
+        if not public_keys_by_kid or kid not in public_keys_by_kid:
+            return None, f"grant_missing_mldsa87_public_key:{kid}"
+        pk_bytes = public_keys_by_kid[kid]
+    res = scitt_cose.verify_cose_sign1_statement(
+        cose_bytes,
+        expected_issuer_did=kid,
+        mldsa87_provider=mldsa87_provider,
+        mldsa87_public_key=pk_bytes,
+    )
+    if not res.valid:
+        return None, f"grant_cose_verify_failed:{','.join(res.errors)}"
+    try:
+        payload = strict_json.loads(payload_bstr.decode("utf-8"))
+    except Exception as exc:
+        return None, f"grant_invalid_json:{exc}"
+    if not isinstance(payload, dict) or payload.get(CLAIM_PROFILE) != DELEGATION_PROFILE:
+        return None, f"grant_unexpected_profile:{payload.get(CLAIM_PROFILE) if isinstance(payload, dict) else None!r}"
+    gid = payload.get("grant_id")
+    delegate_kid = payload.get("delegate_kid")
+    domains = payload.get("domains")
+    relations = payload.get("relations")
+    if not isinstance(gid, str) or not gid.strip():
+        return None, "grant_missing_grant_id"
+    if not isinstance(delegate_kid, str) or not delegate_kid.strip():
+        return None, "grant_missing_delegate_kid"
+    if not isinstance(domains, list) or not domains or any(not isinstance(d, str) or not d for d in domains):
+        return None, "grant_invalid_domains"
+    if not isinstance(relations, list) or not relations or any(r not in SUPERSESSION_RELATIONS for r in relations):
+        return None, "grant_invalid_relations"
+    claims_raw = payload.get("claims")
+    claims_scope: Mapping[str, Any] | frozenset[str] | None = None
+    if isinstance(claims_raw, dict):
+        claims_scope = claims_raw
+    elif isinstance(claims_raw, list) and all(isinstance(c, str) for c in claims_raw):
+        claims_scope = frozenset(claims_raw)
+    elif claims_raw is not None:
+        return None, "grant_invalid_claims_scope"
+    try:
+        vf = parse_bitemporal_ts(payload[CLAIM_VALID_FROM]) if CLAIM_VALID_FROM in payload else None
+        vu = parse_bitemporal_ts(payload[CLAIM_VALID_UNTIL]) if CLAIM_VALID_UNTIL in payload else None
+    except ValueError as exc:
+        return None, f"grant_invalid_window:{exc}"
+    if vf is not None and vu is not None and vu < vf:
+        return None, "grant_invalid_window"
+    return (
+        DelegationGrant(
+            grant_id=gid,
+            grantor_kid=kid,
+            delegate_kid=delegate_kid,
+            domains=frozenset(domains),
+            relations=frozenset(relations),
+            claims=claims_scope,
+            valid_from=vf,
+            valid_until=vu,
+        ),
+        None,
+    )
+
+
+def _grant_authorizes_statement(
+    grants: Sequence[DelegationGrant],
+    target_issuer_kid: str,
+    stmt: SupersessionStatement,
+) -> bool:
+    """Return True iff a verified signed grant covers (grantor, delegate, domain, claim, relation)."""
+    for g in grants:
+        if g.grantor_kid != target_issuer_kid or g.delegate_kid != stmt.issuer_kid:
+            continue
+        if stmt.domain not in g.domains:
+            continue
+        if stmt.relation is None or stmt.relation not in g.relations:
+            continue
+        if g.valid_from is not None and stmt.tx_time < g.valid_from:
+            continue
+        if g.valid_until is not None and stmt.tx_time > g.valid_until:
+            continue
+        if g.claims is not None:
+            if isinstance(g.claims, frozenset):
+                if not set(stmt.claim.keys()).issubset(g.claims):
+                    continue
+            else:
+                if any(stmt.claim.get(k) != v for k, v in g.claims.items()):
+                    continue
+        return True
+    return False
+
+
+def _verify_signer_authority(
+    stmt: SupersessionStatement,
+    target_issuer_kid: str,
+    verified_grants: Sequence[DelegationGrant],
+    delegated_authorities: Mapping[str, Collection[str]] | None,
+) -> bool:
+    """Section 7(a): statement signer must be target issuer kid or authorized delegate."""
+    if stmt.issuer_kid and stmt.issuer_kid == target_issuer_kid:
+        return True
+    if _grant_authorizes_statement(verified_grants, target_issuer_kid, stmt):
+        return True
+    allowed_delegates = (delegated_authorities or {}).get(target_issuer_kid, ())
+    return stmt.issuer_kid in allowed_delegates
 
 
 def _decode_and_verify_statement(
@@ -303,6 +533,36 @@ def _decode_and_verify_statement(
     return stmt, None
 
 
+def _verify_log_receipt_for_statement(
+    stmt_id: str,
+    stmt_cose: bytes,
+    scitt_receipts: Mapping[str, bytes] | None,
+    ts_pubkey_did: str | None,
+    *,
+    public_keys_by_kid: Mapping[str, bytes] | None = None,
+    mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
+) -> tuple[bool, int | None, int | None, str | None, str | None]:
+    """Verify an RFC 9942 SCITT COSE Receipt backing a statement's tx_time.
+
+    Returns ``(anchored, leaf_index, tree_size, merkle_root, err)``.
+    """
+    if not scitt_receipts or stmt_id not in scitt_receipts:
+        return False, None, None, None, None
+    if not ts_pubkey_did:
+        return False, None, None, None, f"missing_ts_pubkey_did:{stmt_id}"
+    ts_pk = (public_keys_by_kid or {}).get(ts_pubkey_did)
+    receipt_res = scitt_cose.verify_scitt_receipt(
+        scitt_receipts[stmt_id],
+        stmt_cose,
+        ts_pubkey_did,
+        mldsa87_provider=mldsa87_provider,
+        mldsa87_public_key=ts_pk,
+    )
+    if not receipt_res.valid:
+        return False, None, None, None, f"invalid_scitt_receipt:{stmt_id}:{','.join(receipt_res.errors)}"
+    return True, receipt_res.leaf_index, receipt_res.tree_size, receipt_res.merkle_root, None
+
+
 def verify_supersession_chain(
     statements_cose: Sequence[bytes],
     *,
@@ -310,18 +570,44 @@ def verify_supersession_chain(
     mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
     trusted_issuers: Collection[str] | None = None,
     delegated_authorities: Mapping[str, Collection[str]] | None = None,
+    delegation_grants: Sequence[bytes] | None = None,
+    require_target_digest: bool = True,
+    scitt_receipts: Mapping[str, bytes] | None = None,
+    ts_pubkey_did: str | None = None,
+    require_log_anchor: bool = False,
     as_of: int | str | None = None,
 ) -> SupersessionVerifyResult:
     """Verify a set/chain of SCITT COSE_Sign1 statements for bitemporal supersession.
 
     Fails closed on any signature failure, unknown key, untrusted issuer,
-    cross-domain supersession, cycle, fork, bitemporal regression, or
-    post-revocation supersession.
+    unauthorized signer (``unauthorized_supersession_signer``), missing or
+    mismatched ``target_digest`` (``supersession_target_digest_mismatch``),
+    cross-domain supersession, cycle, fork, log/bitemporal regression, or
+    post-revocation supersession. When ``scitt_receipts`` + ``ts_pubkey_did``
+    are provided, RFC 9942 ``vdp`` Merkle inclusion order (``leaf_index``)
+    supersedes self-reported ``tx_time`` for ordering and revocation checks.
+    When ``require_log_anchor=True`` and any statement lacks verified log
+    inclusion evidence, returns ``status="PROVISIONAL"`` with
+    ``provisional_reasons=["unanchored_tx_time"]``.
     """
     if not statements_cose:
         return SupersessionVerifyResult(
             valid=False, status="INVALID", errors=["empty_statement_chain"]
         )
+
+    verified_grants: list[DelegationGrant] = []
+    if delegation_grants:
+        for g_idx, raw_grant in enumerate(delegation_grants):
+            grant, g_err = _decode_and_verify_delegation_grant(
+                raw_grant,
+                public_keys_by_kid=public_keys_by_kid,
+                mldsa87_provider=mldsa87_provider,
+            )
+            if g_err is not None or grant is None:
+                return SupersessionVerifyResult(
+                    valid=False, status="INVALID", errors=[f"grant[{g_idx}]:{g_err}"]
+                )
+            verified_grants.append(grant)
 
     decoded: dict[str, SupersessionStatement] = {}
     errors: list[str] = []
@@ -341,10 +627,45 @@ def verify_supersession_chain(
         if stmt.statement_id in decoded:
             errors.append(f"duplicate_statement_id:{stmt.statement_id}")
             continue
+        anchored, leaf_index, tree_size, root, rcpt_err = _verify_log_receipt_for_statement(
+            stmt.statement_id,
+            raw,
+            scitt_receipts,
+            ts_pubkey_did,
+            public_keys_by_kid=public_keys_by_kid,
+            mldsa87_provider=mldsa87_provider,
+        )
+        if rcpt_err is not None:
+            errors.append(rcpt_err)
+            continue
+        if anchored:
+            stmt = SupersessionStatement(
+                statement_id=stmt.statement_id,
+                domain=stmt.domain,
+                issuer_kid=stmt.issuer_kid,
+                cose_alg=stmt.cose_alg,
+                valid_from=stmt.valid_from,
+                valid_until=stmt.valid_until,
+                tx_time=stmt.tx_time,
+                statement_digest=stmt.statement_digest,
+                claim=stmt.claim,
+                relation=stmt.relation,
+                target_id=stmt.target_id,
+                target_digest=stmt.target_digest,
+                reason=stmt.reason,
+                log_seq=leaf_index,
+                log_tree_size=tree_size,
+                log_root=root,
+                log_anchored=True,
+            )
         decoded[stmt.statement_id] = stmt
 
     if errors:
         return SupersessionVerifyResult(valid=False, status="INVALID", errors=errors)
+
+    all_anchored = all(s.log_anchored for s in decoded.values())
+    freshness = "anchored" if all_anchored else "unanchored"
+    prov_reasons = [] if all_anchored else ["unanchored_tx_time"]
 
     # Build forward edges: target_id -> list of statements targeting it
     children: dict[str, list[SupersessionStatement]] = {sid: [] for sid in decoded}
@@ -357,15 +678,33 @@ def verify_supersession_chain(
                 valid=False,
                 status="INVALID",
                 errors=[f"missing_target:{stmt.statement_id}->{stmt.target_id}"],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
             )
         target = decoded[stmt.target_id]
 
-        # Target digest binding check if provided
-        if stmt.target_digest is not None and stmt.target_digest != target.statement_digest:
+        # Section 7(b): target_digest binding (mandatory when require_target_digest=True)
+        if stmt.target_digest is None:
+            if require_target_digest:
+                return SupersessionVerifyResult(
+                    valid=False,
+                    status="INVALID",
+                    errors=[
+                        f"supersession_target_digest_mismatch:missing:{stmt.statement_id}->{target.statement_id}"
+                    ],
+                    tx_time_anchored=all_anchored,
+                    freshness=freshness,
+                    provisional_reasons=prov_reasons,
+                )
+        elif stmt.target_digest != target.statement_digest:
             return SupersessionVerifyResult(
                 valid=False,
                 status="INVALID",
-                errors=[f"target_digest_mismatch:{stmt.statement_id}->{target.statement_id}"],
+                errors=[f"supersession_target_digest_mismatch:{stmt.statement_id}->{target.statement_id}"],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
             )
 
         # Domain isolation check
@@ -377,27 +716,56 @@ def verify_supersession_chain(
                     f"cross_domain_supersession:{stmt.statement_id}({stmt.domain})"
                     f"->{target.statement_id}({target.domain})"
                 ],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
             )
 
-        # Authority check: same issuer or explicit delegation
-        if stmt.issuer_kid != target.issuer_kid:
-            allowed_delegates = (delegated_authorities or {}).get(target.issuer_kid, ())
-            if stmt.issuer_kid not in allowed_delegates:
+        # Section 7(a): signer-authority check (target issuer kid or authorized delegate)
+        if not _verify_signer_authority(
+            stmt, target.issuer_kid, verified_grants, delegated_authorities
+        ):
+            return SupersessionVerifyResult(
+                valid=False,
+                status="INVALID",
+                errors=[
+                    f"unauthorized_supersession_signer:{stmt.statement_id}"
+                    f"({stmt.issuer_kid})->{target.statement_id}({target.issuer_kid})"
+                ],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
+            )
+
+        # Section 7(c): ordering uses log_seq when both are anchored (prevents tx_time backdating)
+        if stmt.log_anchored and target.log_anchored:
+            assert stmt.log_seq is not None and target.log_seq is not None
+            if stmt.log_seq < target.log_seq:
                 return SupersessionVerifyResult(
                     valid=False,
                     status="INVALID",
-                    errors=[
-                        f"untrusted_supersession_authority:{stmt.statement_id}"
-                        f"({stmt.issuer_kid})->{target.statement_id}({target.issuer_kid})"
-                    ],
+                    errors=[f"log_order_regression:{stmt.statement_id}->{target.statement_id}"],
+                    tx_time_anchored=all_anchored,
+                    freshness=freshness,
+                    provisional_reasons=prov_reasons,
                 )
-
-        # Bitemporal monotonicity
-        if stmt.tx_time < target.tx_time or stmt.valid_from < target.valid_from:
+        elif stmt.tx_time < target.tx_time:
             return SupersessionVerifyResult(
                 valid=False,
                 status="INVALID",
                 errors=[f"bitemporal_regression:{stmt.statement_id}->{target.statement_id}"],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
+            )
+        if stmt.valid_from < target.valid_from:
+            return SupersessionVerifyResult(
+                valid=False,
+                status="INVALID",
+                errors=[f"bitemporal_regression:{stmt.statement_id}->{target.statement_id}"],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
             )
 
         children[target.statement_id].append(stmt)
@@ -426,7 +794,7 @@ def verify_supersession_chain(
                 errors=[f"supersession_cycle_detected:{sid}"],
             )
 
-    # Detect forks & post-revocation supersessions
+    # Detect forks & post-revocation supersessions (unconditional on tx_time/as_of)
     for target_id, kids in children.items():
         if len(kids) > 1:
             return SupersessionVerifyResult(
@@ -436,6 +804,18 @@ def verify_supersession_chain(
                     f"conflicting_supersession_fork:{target_id}:"
                     + ",".join(sorted(k.statement_id for k in kids))
                 ],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
+            )
+        if kids and decoded[target_id].relation == "revokes":
+            return SupersessionVerifyResult(
+                valid=False,
+                status="INVALID",
+                errors=[f"revoked_claim_cannot_be_superseded:{target_id}->{kids[0].statement_id}"],
+                tx_time_anchored=all_anchored,
+                freshness=freshness,
+                provisional_reasons=prov_reasons,
             )
 
     # Walk from roots in chronological order
@@ -445,6 +825,9 @@ def verify_supersession_chain(
             valid=False,
             status="INVALID",
             errors=[f"expected_single_root_found:{len(roots)}"],
+            tx_time_anchored=all_anchored,
+            freshness=freshness,
+            provisional_reasons=prov_reasons,
         )
 
     as_of_ts = parse_bitemporal_ts(as_of) if as_of is not None else None
@@ -495,6 +878,19 @@ def verify_supersession_chain(
 
     head_id = chain_order[-1]
     head_stmt = decoded[head_id]
+    if require_log_anchor and not all_anchored:
+        return SupersessionVerifyResult(
+            valid=False,
+            status="PROVISIONAL",
+            head_statement_id=head_id,
+            active_statement_id=None,
+            chain_order=chain_order,
+            revoked_ids=revoked_ids,
+            superseded_ids=superseded_ids,
+            tx_time_anchored=False,
+            freshness="unanchored",
+            provisional_reasons=["unanchored_tx_time"],
+        )
     if head_stmt.relation == "revokes":
         return SupersessionVerifyResult(
             valid=True,
@@ -504,6 +900,9 @@ def verify_supersession_chain(
             chain_order=chain_order,
             revoked_ids=revoked_ids,
             superseded_ids=superseded_ids,
+            tx_time_anchored=all_anchored,
+            freshness=freshness,
+            provisional_reasons=prov_reasons,
         )
 
     if as_of_ts is not None and head_stmt.valid_until is not None and as_of_ts > head_stmt.valid_until:
@@ -515,6 +914,9 @@ def verify_supersession_chain(
             revoked_ids=revoked_ids,
             superseded_ids=superseded_ids,
             errors=[f"claim_expired:{head_id}"],
+            tx_time_anchored=all_anchored,
+            freshness=freshness,
+            provisional_reasons=prov_reasons,
         )
 
     return SupersessionVerifyResult(
@@ -525,6 +927,173 @@ def verify_supersession_chain(
         chain_order=chain_order,
         revoked_ids=revoked_ids,
         superseded_ids=superseded_ids,
+        tx_time_anchored=all_anchored,
+        freshness=freshness,
+        provisional_reasons=prov_reasons,
+    )
+
+
+def verify_receipt_supersession_statement(
+    statement_cose: bytes,
+    target_receipt: Mapping[str, Any],
+    *,
+    public_keys_by_kid: Mapping[str, bytes] | None = None,
+    mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
+    trusted_issuers: Collection[str] | None = None,
+    delegated_authorities: Mapping[str, Collection[str]] | None = None,
+    delegation_grants: Sequence[bytes] | None = None,
+    scitt_receipt: bytes | None = None,
+    ts_pubkey_did: str | None = None,
+    require_log_anchor: bool = True,
+) -> SupersessionVerifyResult:
+    """Verify a ``scitt.supersession.v1`` statement against a target CPR receipt.
+
+    Implements the combined Section 7 rule from draft-02:
+    (a) Signer authority matches target receipt's protected ``kid`` (``sig.key``
+        or ``issuer.id``) or a signed delegation grant covering ``domain``,
+        ``claim``, and ``relation`` -> else ``unauthorized_supersession_signer``.
+    (b) ``target_digest`` is REQUIRED and equals Section 5's ``sha256:``
+        canonical unsigned receipt digest -> else ``supersession_target_digest_mismatch``.
+    (c) ``target_id`` equals target receipt's ``receipt_id`` -> else
+        ``supersession_target_id_mismatch``.
+    (d) Where ``require_log_anchor=True``, ``tx_time`` MUST be backed by a valid
+        RFC 9942 COSE Receipt; otherwise returns ``status="PROVISIONAL"`` with
+        ``provisional_reasons=["unanchored_tx_time"]``.
+    """
+    stmt, err = _decode_and_verify_statement(
+        statement_cose,
+        public_keys_by_kid=public_keys_by_kid,
+        mldsa87_provider=mldsa87_provider,
+    )
+    if err is not None or stmt is None:
+        return SupersessionVerifyResult(valid=False, status="INVALID", errors=[err or "decode_failed"])
+    if stmt.relation is None:
+        return SupersessionVerifyResult(valid=False, status="INVALID", errors=["missing_relation"])
+    if trusted_issuers is not None and stmt.issuer_kid not in trusted_issuers:
+        return SupersessionVerifyResult(
+            valid=False,
+            status="INVALID",
+            errors=[f"untrusted_issuer:{stmt.statement_id}:{stmt.issuer_kid}"],
+        )
+
+    verified_grants: list[DelegationGrant] = []
+    if delegation_grants:
+        for g_idx, raw_grant in enumerate(delegation_grants):
+            grant, g_err = _decode_and_verify_delegation_grant(
+                raw_grant,
+                public_keys_by_kid=public_keys_by_kid,
+                mldsa87_provider=mldsa87_provider,
+            )
+            if g_err is not None or grant is None:
+                return SupersessionVerifyResult(
+                    valid=False, status="INVALID", errors=[f"grant[{g_idx}]:{g_err}"]
+                )
+            verified_grants.append(grant)
+
+    target_receipt_id = target_receipt.get("receipt_id")
+    if not isinstance(target_receipt_id, str) or not target_receipt_id:
+        return SupersessionVerifyResult(
+            valid=False, status="INVALID", errors=["missing_target_receipt_id"]
+        )
+
+    sig_obj = target_receipt.get("sig")
+    target_kid = ""
+    if isinstance(sig_obj, Mapping) and isinstance(sig_obj.get("key"), str):
+        target_kid = sig_obj["key"]
+    elif isinstance(target_receipt.get("issuer"), Mapping) and isinstance(
+        target_receipt["issuer"].get("id"), str
+    ):
+        target_kid = target_receipt["issuer"]["id"]
+    if not target_kid:
+        return SupersessionVerifyResult(
+            valid=False, status="INVALID", errors=["missing_target_receipt_kid"]
+        )
+
+    # (a) Signer authority
+    if not _verify_signer_authority(stmt, target_kid, verified_grants, delegated_authorities):
+        return SupersessionVerifyResult(
+            valid=False,
+            status="INVALID",
+            errors=[
+                f"unauthorized_supersession_signer:{stmt.statement_id}({stmt.issuer_kid})->{target_receipt_id}({target_kid})"
+            ],
+        )
+
+    # (c) target_id check (separate from target_digest)
+    if stmt.target_id != target_receipt_id:
+        return SupersessionVerifyResult(
+            valid=False,
+            status="INVALID",
+            errors=[
+                f"supersession_target_id_mismatch:{stmt.statement_id}:{stmt.target_id}!={target_receipt_id}"
+            ],
+        )
+
+    # (b) mandatory target_digest check against Section 5 sha256 canonical unsigned receipt digest
+    try:
+        expected_digest = compute_target_receipt_digest(target_receipt)
+    except Exception as exc:
+        return SupersessionVerifyResult(
+            valid=False, status="INVALID", errors=[f"invalid_target_receipt:{exc}"]
+        )
+    if not stmt.target_digest or stmt.target_digest != expected_digest:
+        return SupersessionVerifyResult(
+            valid=False,
+            status="INVALID",
+            errors=[
+                f"supersession_target_digest_mismatch:{stmt.statement_id}:{stmt.target_digest}!={expected_digest}"
+            ],
+        )
+
+    # (d) log-backed tx_time verification (RFC 9942 COSE Receipt)
+    receipts_map = {stmt.statement_id: scitt_receipt} if scitt_receipt is not None else None
+    anchored, _leaf_index, _tree_size, _root, rcpt_err = _verify_log_receipt_for_statement(
+        stmt.statement_id,
+        statement_cose,
+        receipts_map,
+        ts_pubkey_did,
+        public_keys_by_kid=public_keys_by_kid,
+        mldsa87_provider=mldsa87_provider,
+    )
+    if rcpt_err is not None:
+        return SupersessionVerifyResult(valid=False, status="INVALID", errors=[rcpt_err])
+
+    if not anchored:
+        if require_log_anchor:
+            return SupersessionVerifyResult(
+                valid=False,
+                status="PROVISIONAL",
+                head_statement_id=stmt.statement_id,
+                active_statement_id=None,
+                chain_order=[stmt.statement_id],
+                tx_time_anchored=False,
+                freshness="unanchored",
+                provisional_reasons=["unanchored_tx_time"],
+            )
+        return SupersessionVerifyResult(
+            valid=True,
+            status="REVOKED" if stmt.relation == "revokes" else "ACTIVE",
+            head_statement_id=stmt.statement_id,
+            active_statement_id=None if stmt.relation == "revokes" else stmt.statement_id,
+            chain_order=[stmt.statement_id],
+            revoked_ids=[target_receipt_id] if stmt.relation == "revokes" else [],
+            superseded_ids=[] if stmt.relation == "revokes" else [target_receipt_id],
+            tx_time_anchored=False,
+            freshness="unanchored",
+            provisional_reasons=["unanchored_tx_time"],
+        )
+
+    return SupersessionVerifyResult(
+        valid=True,
+        status="REVOKED" if stmt.relation == "revokes" else "ACTIVE",
+        head_statement_id=stmt.statement_id,
+        active_statement_id=None if stmt.relation == "revokes" else stmt.statement_id,
+        chain_order=[stmt.statement_id],
+        revoked_ids=[target_receipt_id] if stmt.relation == "revokes" else [],
+        superseded_ids=[] if stmt.relation == "revokes" else [target_receipt_id],
+        tx_time_anchored=True,
+        freshness="anchored",
+        provisional_reasons=[],
     )
 
 
@@ -536,6 +1105,11 @@ def verify_active_claim(
     mldsa87_provider: mldsa87.MlDsa87Provider | None = None,
     trusted_issuers: Collection[str] | None = None,
     delegated_authorities: Mapping[str, Collection[str]] | None = None,
+    delegation_grants: Sequence[bytes] | None = None,
+    require_target_digest: bool = True,
+    scitt_receipts: Mapping[str, bytes] | None = None,
+    ts_pubkey_did: str | None = None,
+    require_log_anchor: bool = False,
     as_of: int | str | None = None,
 ) -> SupersessionVerifyResult:
     """Verify that ``claim_statement_id`` is currently ACTIVE (not stale, not revoked)."""
@@ -545,6 +1119,11 @@ def verify_active_claim(
         mldsa87_provider=mldsa87_provider,
         trusted_issuers=trusted_issuers,
         delegated_authorities=delegated_authorities,
+        delegation_grants=delegation_grants,
+        require_target_digest=require_target_digest,
+        scitt_receipts=scitt_receipts,
+        ts_pubkey_did=ts_pubkey_did,
+        require_log_anchor=require_log_anchor,
         as_of=as_of,
     )
     if not res.valid:
@@ -559,6 +1138,9 @@ def verify_active_claim(
             revoked_ids=res.revoked_ids,
             superseded_ids=res.superseded_ids,
             errors=[f"revoked_claim_rejected:{claim_statement_id}"],
+            tx_time_anchored=res.tx_time_anchored,
+            freshness=res.freshness,
+            provisional_reasons=res.provisional_reasons,
         )
     if res.active_statement_id != claim_statement_id:
         return SupersessionVerifyResult(
@@ -570,5 +1152,8 @@ def verify_active_claim(
             revoked_ids=res.revoked_ids,
             superseded_ids=res.superseded_ids,
             errors=[f"stale_claim_superseded:{claim_statement_id}->{res.active_statement_id}"],
+            tx_time_anchored=res.tx_time_anchored,
+            freshness=res.freshness,
+            provisional_reasons=res.provisional_reasons,
         )
     return res
